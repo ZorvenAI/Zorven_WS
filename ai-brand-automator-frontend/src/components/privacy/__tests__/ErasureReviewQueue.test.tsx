@@ -229,5 +229,7 @@ describe('decided requests', () => {
     expect(erased).toHaveTextContent('Erased records: MR-000090-v1');
     expect(kept).toHaveTextContent('Kept under legal hold by naveen');
     expect(kept).toHaveTextContent(`Reason: ${REASON}`);
+    // hold_until is a calendar date: it must not shift a day west of UTC.
+    expect(kept).toHaveTextContent(`until ${new Date(2033, 10, 20).toLocaleDateString()}`);
   });
 });

@@ -37,7 +37,12 @@ const STATUS_LABEL: Record<ReviewStatus, string> = {
 
 function formatDate(value: string | null): string {
   if (!value) return '—';
-  const date = new Date(value);
+  // A bare YYYY-MM-DD (hold_until) is a calendar date. `new Date` would
+  // read it as UTC midnight and show the day before west of Greenwich.
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  const date = dateOnly
+    ? new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]))
+    : new Date(value);
   return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString();
 }
 
