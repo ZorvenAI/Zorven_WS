@@ -315,19 +315,26 @@ _FALLBACK_PROMPTS: dict[str, str] = {
         "1. For each field, extract the value ONLY if the evidence "
         "directly supports it.\n"
         "2. Every field MUST include evidence references pointing to "
-        "the source — either {recording_id, t_start, t_end} for "
-        "transcript spans or {media_id} for media OCR.\n"
-        "3. Set confidence between 0.0 and 1.0 based on how clearly "
-        "the evidence supports the value.\n"
+        "the source — either {recording_id, t_start, t_end, quote} for "
+        "transcript lines or {media_id, quote} for media OCR. Copy "
+        "t_start and t_end from the [t_start-t_end] prefix of the exact "
+        "line the value comes from: the answer, not the question that "
+        "prompted it. quote is the supporting words copied verbatim "
+        "from that line.\n"
+        "3. Set confidence between 0.0 and 1.0 for each field on its "
+        "own: 0.9 or more only when a speaker states the value "
+        "outright; 0.6-0.8 when it is paraphrased, partial or "
+        "inferred; below 0.5 when it is a guess. Fields differ, so do "
+        "not give every field the same number.\n"
         "4. For JSON-typed fields (arrays, objects), return the value "
         "in the specified shape.\n"
         "5. Omit fields where the evidence is insufficient.\n"
         "\n"
         "Return ONLY valid JSON in this exact format:\n"
         '{"fields": [\n'
-        '  {"field_name": "...", "value": ..., "confidence": 0.95, '
-        '"evidence": [{"recording_id": "...", "t_start": 12.5, '
-        '"t_end": 18.3}]}\n'
+        '  {"field_name": "...", "value": ..., "confidence": <0.0-1.0>, '
+        '"evidence": [{"recording_id": "...", "t_start": <line start>, '
+        '"t_end": <line end>, "quote": "..."}]}\n'
         "]}"
     ),
 }

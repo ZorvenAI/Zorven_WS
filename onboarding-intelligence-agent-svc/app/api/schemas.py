@@ -386,6 +386,9 @@ class EvidenceRef(BaseModel):
     t_start: float | None = None
     t_end: float | None = None
     media_id: str | None = None
+    #: The words in the cited line that support the value. Used to find the
+    #: right line when the model's timestamps are off; never stored.
+    quote: str | None = None
 
     @field_validator("recording_id", mode="before")
     @classmethod

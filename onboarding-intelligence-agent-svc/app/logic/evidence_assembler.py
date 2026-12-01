@@ -35,6 +35,10 @@ class EvidenceBlock:
     media_id: str | None = None
     compressed: bool = False
     original_token_estimate: int = 0
+    #: Per-line text with its own timestamps: ``{recording_id, t_start, t_end,
+    #: text}``. The extractor shows each line with its time so the model cites
+    #: the line it read, and checks the citation against these afterwards.
+    segments: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -454,6 +458,7 @@ class EvidenceAssembler:
 
             segments_text: list[str] = []
             spans: list[EvidenceSpan] = []
+            lines: list[dict[str, Any]] = []
             labels = build_speaker_labels(transcript)
 
             for seg in transcript:
@@ -461,9 +466,8 @@ class EvidenceAssembler:
                 if not text:
                     continue
 
-                segments_text.append(
-                    attribute_segment(text, label_for(labels, seg.get("speaker")))
-                )
+                said = attribute_segment(text, label_for(labels, seg.get("speaker")))
+                segments_text.append(said)
 
                 t_start = seg.get("t_start")
                 t_end = seg.get("t_end")
@@ -475,6 +479,14 @@ class EvidenceAssembler:
                             t_end=float(t_end),
                         )
                     )
+                    lines.append(
+                        {
+                            "recording_id": recording_id,
+                            "t_start": float(t_start),
+                            "t_end": float(t_end),
+                            "text": said,
+                        }
+                    )
 
             if segments_text:
                 full_text = "\n".join(segments_text)
@@ -485,6 +497,7 @@ class EvidenceAssembler:
                         source_type="transcript",
                         recording_id=recording_id,
                         original_token_estimate=len(full_text) // 4,
+                        segments=lines,
                     )
                 )
 

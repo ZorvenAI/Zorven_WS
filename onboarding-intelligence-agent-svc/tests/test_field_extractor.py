@@ -605,3 +605,138 @@ async def test_tenant_isolation_blocks_foreign_uuid():
         )
 
     assert exc.value.verdict.rule_id == "OG-05"
+
+
+# ── Source alignment and confidence (mission-statement regression) ────────
+
+
+def _meeting_blocks() -> list[EvidenceBlock]:
+    """The shape of the real case: the question, then the answer."""
+    lines = [
+        (366.9, 370.7, "Operator: what is your current mission statement"),
+        (
+            373.3,
+            382.0,
+            "Participant: to enrich our community through uncompromising "
+            "quality scratch-made culinary heritage uniting generations",
+        ),
+        (435.7, 457.3, "Operator: what unique problem are you trying to solve"),
+    ]
+    segments = [
+        {"recording_id": "85", "t_start": a, "t_end": b, "text": t} for a, b, t in lines
+    ]
+    return [
+        EvidenceBlock(
+            text="\n".join(t for _, _, t in lines),
+            spans=[
+                EvidenceSpan(recording_id="85", t_start=a, t_end=b) for a, b, _ in lines
+            ],
+            source_type="transcript",
+            recording_id="85",
+            segments=segments,
+        )
+    ]
+
+
+def test_each_line_is_shown_with_its_own_time():
+    text = FieldExtractor._build_evidence_text(_meeting_blocks())
+    assert "[373.3-382.0] Participant: to enrich our community" in text
+    assert "Spans:" not in text
+
+
+def test_a_citation_of_the_wrong_line_moves_to_the_line_that_says_it():
+    from app.logic.field_extractor import align_evidence
+
+    # The model cited the later question's time, as in the bug report.
+    ref = {
+        "recording_id": "85",
+        "t_start": 435.7,
+        "t_end": 457.3,
+        "quote": "enrich our community through uncompromising quality",
+    }
+    aligned, support = align_evidence([ref], _meeting_blocks())
+    assert aligned == [{"recording_id": "85", "t_start": 373.3, "t_end": 382.0}]
+    assert support == 1.0
+
+
+def test_an_exact_citation_is_kept():
+    from app.logic.field_extractor import align_evidence
+
+    ref = {"recording_id": "85", "t_start": 373.3, "t_end": 382.0, "quote": "enrich"}
+    aligned, _ = align_evidence([ref], _meeting_blocks())
+    assert aligned[0]["t_start"] == 373.3
+
+
+def test_a_quote_found_nowhere_scores_low():
+    from app.logic.field_extractor import align_evidence, score_confidence
+
+    ref = {"recording_id": "85", "t_start": 373.3, "quote": "artisan bakery since 1950"}
+    _, support = align_evidence([ref], _meeting_blocks())
+    assert support == 0.0
+    assert score_confidence(0.95, support) < 0.3
+
+
+def test_confidence_follows_the_evidence_not_one_fixed_number():
+    from app.logic.field_extractor import score_confidence
+
+    stated = score_confidence(0.95, 1.0)
+    paraphrased = score_confidence(0.95, 0.6)
+    assert stated == 0.95
+    assert paraphrased < stated
+    assert score_confidence(0.7, 1.0) < stated
+
+
+async def test_extracted_fields_store_the_answer_line_and_a_scored_confidence():
+    response = json.dumps(
+        {
+            "fields": [
+                {
+                    "field_name": "mission_statement",
+                    "value": "To enrich our community through uncompromising "
+                    "quality scratch-made culinary heritage",
+                    "confidence": 0.95,
+                    "evidence": [
+                        {
+                            "recording_id": "85",
+                            "t_start": 435.7,
+                            "t_end": 457.3,
+                            "quote": "to enrich our community through "
+                            "uncompromising quality scratch-made culinary heritage",
+                        }
+                    ],
+                },
+                {
+                    "field_name": "core_problem",
+                    "value": "Competing with chain restaurants on price",
+                    "confidence": 0.95,
+                    "evidence": [
+                        {
+                            "recording_id": "85",
+                            "t_start": 435.7,
+                            "t_end": 457.3,
+                            "quote": "competing with chain restaurants on price",
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+    extractor = FieldExtractor(llm=_make_llm([response]), settings=_make_settings())
+    result = await extractor.extract_all(
+        evidence_blocks=_meeting_blocks(),
+        existing_provenance=[],
+        valid_recording_ids={"85"},
+    )
+    by_name = {f["field_name"]: f for f in result.fields_written}
+
+    mission = by_name["mission_statement"]
+    assert mission["evidence"] == [
+        {"recording_id": "85", "t_start": 373.3, "t_end": 382.0}
+    ]
+    assert mission["confidence"] == 0.95
+
+    # Nothing in the meeting says this, so it no longer reads as 95% and it
+    # goes to mandatory review.
+    problem = by_name["core_problem"]
+    assert problem["confidence"] < 0.6
+    assert problem["classification"] == "KEY"

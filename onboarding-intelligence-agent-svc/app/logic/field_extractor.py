@@ -11,6 +11,7 @@ one page does not lose the others (AC-5).
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -120,6 +121,10 @@ class FieldExtractor:
                 valid_recording_ids=valid_recording_ids,
                 valid_media_ids=valid_media_ids,
             )
+            for f in grounded:
+                f.evidence, support = align_evidence(f.evidence, evidence_blocks)
+                f.confidence = score_confidence(f.confidence, support)
+                f.classification = self._classify_field(f.field_name, f.confidence)
             page_result.fields = grounded
             page_result.dropped_ungrounded = dropped
             result.dropped_ungrounded_total += len(dropped)
@@ -250,19 +255,26 @@ class FieldExtractor:
             "1. For each field, extract the value ONLY if the evidence "
             "directly supports it.\n"
             "2. Every field MUST include evidence references pointing to "
-            "the source — either {recording_id, t_start, t_end} for "
-            "transcript spans or {media_id} for media OCR.\n"
-            "3. Set confidence between 0.0 and 1.0 based on how clearly "
-            "the evidence supports the value.\n"
+            "the source — either {recording_id, t_start, t_end, quote} for "
+            "transcript lines or {media_id, quote} for media OCR. Copy "
+            "t_start and t_end from the [t_start-t_end] prefix of the exact "
+            "line the value comes from: the answer, not the question that "
+            "prompted it. quote is the supporting words copied verbatim "
+            "from that line.\n"
+            "3. Set confidence between 0.0 and 1.0 for each field on its "
+            "own: 0.9 or more only when a speaker states the value "
+            "outright; 0.6-0.8 when it is paraphrased, partial or "
+            "inferred; below 0.5 when it is a guess. Fields differ, so do "
+            "not give every field the same number.\n"
             "4. For JSON-typed fields (arrays, objects), return the value "
             "in the specified shape.\n"
             "5. Omit fields where the evidence is insufficient.\n\n"
             "Return ONLY valid JSON in this exact format:\n"
             "```json\n"
             '{"fields": [\n'
-            '  {"field_name": "...", "value": ..., "confidence": 0.95, '
-            '"evidence": [{"recording_id": "...", "t_start": 12.5, '
-            '"t_end": 18.3}]}\n'
+            '  {"field_name": "...", "value": ..., "confidence": <0.0-1.0>, '
+            '"evidence": [{"recording_id": "...", "t_start": <line start>, '
+            '"t_end": <line end>, "quote": "..."}]}\n'
             "]}\n"
             "```\n"
         )
@@ -532,6 +544,17 @@ class FieldExtractor:
                 header += f", media={block.media_id}"
             header += "]"
 
+            if block.segments and not block.compressed:
+                # Each line carries its own time, so a citation names the
+                # line it came from. A separate list of every span left the
+                # model to guess which time went with which line.
+                body = "\n".join(
+                    f"[{seg['t_start']:.1f}-{seg['t_end']:.1f}] {seg['text']}"
+                    for seg in block.segments
+                )
+                parts.append(f"{header}\n{body}")
+                continue
+
             span_info = ""
             if block.spans:
                 spans_str = ", ".join(
@@ -544,3 +567,112 @@ class FieldExtractor:
             parts.append(f"{header}{span_info}\n{block.text}")
 
         return "\n\n---\n\n".join(parts)
+
+
+# ── Citation alignment and confidence (source + percentage fixes) ─────────
+
+_WORD = re.compile(r"[a-z0-9']+")
+_STOPWORDS = frozenset(
+    "a an and are as at be but by do for from has have i in is it its of on "
+    "or our so that the their this to us was we what with you your".split()
+)
+
+#: How much of the value's words must appear in one line before that line
+#: counts as the source. Below this, the citation is kept but marked weak.
+_MIN_SUPPORT = 0.5
+
+
+def _words(text: Any) -> set[str]:
+    if not isinstance(text, str):
+        text = json.dumps(text, ensure_ascii=False, default=str)
+    return {w for w in _WORD.findall(text.lower()) if w not in _STOPWORDS}
+
+
+def _support(needle: set[str], line: str) -> float:
+    """Share of ``needle``'s words that appear in ``line``."""
+    if not needle:
+        return 0.0
+    return len(needle & _words(line)) / len(needle)
+
+
+def _lines(blocks: list[EvidenceBlock]) -> list[dict[str, Any]]:
+    return [seg for b in blocks for seg in b.segments]
+
+
+def align_evidence(
+    evidence: list[dict[str, Any]],
+    blocks: list[EvidenceBlock],
+) -> tuple[list[dict[str, Any]], float]:
+    """Point each transcript citation at the line that actually says it.
+
+    The model is shown every line with its time, but still cites the wrong
+    one -- most often the operator's question rather than the answer, or a
+    time copied from a neighbouring line. Each transcript citation is matched
+    against the real lines of its recording using the quote it gave, and
+    moved to the best-matching line. The span stored is always a real line's
+    times, never a model-invented pair.
+
+    Returns the corrected evidence and how well the best citation is
+    supported by the words of its line (0.0-1.0). Media citations and
+    evidence without per-line text pass through unchanged with support 1.0,
+    as there is nothing to check them against.
+    """
+    lines = _lines(blocks)
+    if not lines:
+        return evidence, 1.0
+
+    aligned: list[dict[str, Any]] = []
+    best_support = 0.0
+    checked = False
+    for ref in evidence:
+        rec = ref.get("recording_id")
+        candidates = [ln for ln in lines if ln["recording_id"] == rec]
+        if ref.get("media_id") or not candidates:
+            aligned.append({k: v for k, v in ref.items() if k != "quote"})
+            continue
+
+        checked = True
+        quote = _words(ref.get("quote") or "")
+        cited = ref.get("t_start")
+
+        def rank(ln: dict[str, Any]) -> tuple[float, float]:
+            # Best quote match first; ties go to the line nearest the cited
+            # time, so an exact model citation is kept as is.
+            near = -abs(ln["t_start"] - cited) if cited is not None else 0.0
+            return (_support(quote, ln["text"]), near)
+
+        best = max(candidates, key=rank)
+        support = _support(quote, best["text"])
+        if not quote:
+            # No quote to check: trust the cited time if it names a line.
+            best = min(
+                candidates,
+                key=lambda ln: abs(ln["t_start"] - (cited or 0.0)),
+            )
+            support = 0.5
+        best_support = max(best_support, support)
+        aligned.append(
+            {
+                "recording_id": rec,
+                "t_start": best["t_start"],
+                "t_end": best["t_end"],
+            }
+        )
+
+    return aligned, (best_support if checked else 1.0)
+
+
+def score_confidence(model_confidence: float, support: float) -> float:
+    """Combine the model's own rating with how well the source backs it.
+
+    The model's number alone is not a measurement: it tends to repeat
+    whatever example the prompt shows, which is how every field came out at
+    exactly 95%. Weighting it by whether the cited line really contains the
+    value gives a figure that moves with the evidence -- a value whose quote
+    cannot be found in any line can no longer score high.
+    """
+    if support >= _MIN_SUPPORT:
+        factor = 0.75 + 0.25 * support
+    else:
+        factor = 0.5 * support / _MIN_SUPPORT + 0.25
+    return round(max(0.0, min(1.0, model_confidence * factor)), 3)
