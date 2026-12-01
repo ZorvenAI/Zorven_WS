@@ -108,7 +108,7 @@ it('dispatches without modal when coverage is good', async () => {
   );
   fireEvent.click(screen.getByRole('button', { name: /Process onboarding data/i }));
   await waitFor(() => {
-    expect(mockTrigger).toHaveBeenCalledWith('sess-1');
+    expect(mockTrigger).toHaveBeenCalledWith('sess-1', { force: false });
   });
 });
 
@@ -124,7 +124,7 @@ it('dispatches the first run without a warning even when coverage is low', async
   );
   fireEvent.click(screen.getByRole('button', { name: /Process onboarding data/i }));
   await waitFor(() => {
-    expect(mockTrigger).toHaveBeenCalledWith('sess-1');
+    expect(mockTrigger).toHaveBeenCalledWith('sess-1', { force: false });
   });
   expect(screen.queryByText(/Some areas have low coverage/)).not.toBeInTheDocument();
 });
@@ -153,7 +153,7 @@ it('dispatches on "Continue anyway"', async () => {
   fireEvent.click(screen.getByRole('button', { name: /Re-process onboarding data/i }));
   fireEvent.click(screen.getByText('Continue anyway'));
   await waitFor(() => {
-    expect(mockTrigger).toHaveBeenCalledWith('sess-1');
+    expect(mockTrigger).toHaveBeenCalledWith('sess-1', { force: true });
   });
 });
 
@@ -184,5 +184,15 @@ it('shows error on dispatch failure', async () => {
   fireEvent.click(screen.getByRole('button', { name: /Process onboarding data/i }));
   await waitFor(() => {
     expect(screen.getByText('OIA unreachable')).toBeInTheDocument();
+  });
+});
+
+it('forces a real re-run when re-processing a reviewed session', async () => {
+  render(
+    <ProcessButton sessionId="sess-1" status="CONFIRMED" coverage={goodCoverage} />,
+  );
+  fireEvent.click(screen.getByRole('button', { name: /Re-process onboarding data/i }));
+  await waitFor(() => {
+    expect(mockTrigger).toHaveBeenCalledWith('sess-1', { force: true });
   });
 });

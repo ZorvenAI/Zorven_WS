@@ -377,10 +377,13 @@ class ProcessExecutor:
                         }
                         for f in extraction.fields_written
                     ]
+                    # The complete result of this run: earlier runs'
+                    # unreviewed values it did not reproduce are dropped.
                     await self._backend.create_provenance_bulk(
                         tenant_id=tenant.tenant_id,
                         session_id=session_id,
                         records=provenance_records,
+                        replace=True,
                     )
 
                 # J-05: handle conflicts — create CONFLICT provenance,

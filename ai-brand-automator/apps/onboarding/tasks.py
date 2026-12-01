@@ -84,17 +84,25 @@ def trigger_recording_summary(
 
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=30)
-def dispatch_process(self, *, session_id, tenant_id, manifest, manifest_hash):
+def dispatch_process(
+    self, *, session_id, tenant_id, manifest, manifest_hash, run_id=""
+):
     """Ask the OIA service to process session evidence (J-01, §10.2.2).
 
     Fire-and-forget from the process action. On 202 stores the job_id on
     the session. Retries on 5xx / connection errors; 4xx is non-retryable.
+
+    ``run_id`` is set for a forced re-run. OIA deduplicates on the key, so
+    without it a re-run on unchanged evidence would get the previous job
+    back and no callback would ever arrive. Celery retries reuse the same
+    kwargs, so a retry of one dispatch still shares its key.
     """
     from apps.onboarding.models import OnboardingSession
 
-    idempotency_key = hashlib.sha256(
-        f"{session_id}:{manifest_hash}".encode()
-    ).hexdigest()
+    key_source = f"{session_id}:{manifest_hash}"
+    if run_id:
+        key_source = f"{key_source}:{run_id}"
+    idempotency_key = hashlib.sha256(key_source.encode()).hexdigest()
 
     url = f"{settings.OIA_SERVICE_URL.rstrip('/')}/v1/process"
     callback_url = (

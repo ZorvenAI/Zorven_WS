@@ -285,6 +285,85 @@ def test_provenance_bulk_updates_pending(tenant, session):
     assert prov.status == ProvenanceStatus.PENDING
 
 
+def _record(field_name: str, value: str = "v") -> dict:
+    return {
+        "model_name": "Company",
+        "field_name": field_name,
+        "extracted_value": value,
+        "confidence": 0.8,
+        "classification": "SECONDARY",
+        "source_span": {"recording_id": "r1", "t_start": 1, "t_end": 2},
+    }
+
+
+def test_provenance_bulk_replace_removes_stale_pending(tenant, session):
+    """A re-run's complete result drops unreviewed values it did not produce;
+    reviewed and conflicting values stay."""
+    for name, status in [
+        ("city", ProvenanceStatus.PENDING),
+        ("industry", ProvenanceStatus.PENDING),
+        ("tagline", ProvenanceStatus.CONFIRMED),
+        ("vision", ProvenanceStatus.EDITED),
+        ("mission", ProvenanceStatus.CONFLICT),
+    ]:
+        make_provenance(session=session, tenant=tenant, field_name=name, status=status)
+
+    resp = _service_client(tenant).post(
+        PROVENANCE_BULK_URL.format(pk=session.pk),
+        {"records": [_record("industry", "New")], "replace": True},
+        format="json",
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["removed"] == 1
+    remaining = set(
+        FieldProvenance.objects.filter(session=session).values_list(
+            "field_name", flat=True
+        )
+    )
+    assert remaining == {"industry", "tagline", "vision", "mission"}
+
+
+def test_provenance_bulk_without_replace_keeps_other_rows(tenant, session):
+    """Partial writes (conflict records, older callers) never delete."""
+    make_provenance(
+        session=session,
+        tenant=tenant,
+        field_name="city",
+        status=ProvenanceStatus.PENDING,
+    )
+
+    resp = _service_client(tenant).post(
+        PROVENANCE_BULK_URL.format(pk=session.pk),
+        {"records": [_record("industry")]},
+        format="json",
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["removed"] == 0
+    assert FieldProvenance.objects.filter(session=session, field_name="city").exists()
+
+
+def test_provenance_bulk_replace_is_session_scoped(tenant, session):
+    """Another session's unreviewed values are untouched."""
+    # One company per tenant, so the other session's company has none.
+    other = make_session(company=make_company())
+    make_provenance(
+        session=other,
+        field_name="city",
+        status=ProvenanceStatus.PENDING,
+    )
+
+    resp = _service_client(tenant).post(
+        PROVENANCE_BULK_URL.format(pk=session.pk),
+        {"records": [_record("industry")], "replace": True},
+        format="json",
+    )
+
+    assert resp.status_code == 200
+    assert FieldProvenance.objects.filter(session=other, field_name="city").exists()
+
+
 def test_provenance_bulk_403_without_token(tenant, session):
     client = APIClient()
     client.defaults["SERVER_NAME"] = "localhost"

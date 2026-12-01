@@ -72,14 +72,17 @@ export default function ProcessButton({
     setDispatching(true);
     setError(null);
     try {
-      await triggerProcess(sessionId);
+      // Re-processing is a deliberate request to run again, so it must not
+      // be answered with the previous run's results.
+      const rerun = status === 'REVIEW_PENDING' || status === 'CONFIRMED';
+      await triggerProcess(sessionId, { force: rerun });
       onDispatch?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Dispatch failed');
     } finally {
       setDispatching(false);
     }
-  }, [sessionId, onDispatch]);
+  }, [sessionId, status, onDispatch]);
 
   const handleClick = useCallback(() => {
     if (status === 'GATHERED' || !hasCoverageShortfall(coverage)) {

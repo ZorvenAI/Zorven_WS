@@ -832,10 +832,11 @@ export async function getSessionDetail(
 /** Dispatch PROCESS for a session (J-01, §10.2.2). */
 export async function triggerProcess(
   sessionId: string,
+  options: { force?: boolean } = {},
 ): Promise<ProcessDispatchResponse> {
   const response = await apiClient.post(
     `${BASE}/sessions/${sessionId}/process/`,
-    {},
+    options.force ? { force: true } : {},
   );
   if (!response.ok) {
     throw new Error(`API ${response.status}: ${await response.text()}`);

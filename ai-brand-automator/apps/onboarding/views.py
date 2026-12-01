@@ -532,7 +532,7 @@ class OnboardingSessionViewSet(RoleBasedPermissionMixin, viewsets.ModelViewSet):
         Builds the evidence manifest, computes its hash, and fires a Celery
         task that POSTs to OIA's ``/v1/process``. AC-4: if the manifest hash
         is unchanged and a job already exists, the existing job_id is returned
-        without re-dispatching.
+        without re-dispatching -- unless ``{"force": true}`` asks for a re-run.
         """
         session = (
             self.get_queryset()
@@ -563,7 +563,18 @@ class OnboardingSessionViewSet(RoleBasedPermissionMixin, viewsets.ModelViewSet):
             json.dumps(manifest, sort_keys=True).encode()
         ).hexdigest()
 
-        if manifest_hash == session.evidence_manifest_hash and session.process_job_id:
+        # A re-run the operator asks for explicitly must run even on the same
+        # evidence: the extraction itself may have changed since (a fix to how
+        # sources and confidence are produced is useless if the old results
+        # are returned). PROCESSING is not an allowed state above, so this
+        # cannot start a second run while one is in flight.
+        force = str(request.data.get("force", "")).lower() in ("true", "1")
+
+        if (
+            not force
+            and manifest_hash == session.evidence_manifest_hash
+            and session.process_job_id
+        ):
             return Response(
                 {
                     "job_id": session.process_job_id,
@@ -590,6 +601,9 @@ class OnboardingSessionViewSet(RoleBasedPermissionMixin, viewsets.ModelViewSet):
             tenant_id=str(session.tenant_id),
             manifest=manifest,
             manifest_hash=manifest_hash,
+            # A forced re-run gets its own OIA idempotency key; otherwise
+            # OIA hands back the previous job and never calls back.
+            run_id=uuid.uuid4().hex if force else "",
         )
 
         return Response(
@@ -3730,10 +3744,31 @@ def create_provenance_bulk(request, pk):
                 )
                 created_count += 1
 
+        # A re-run sends its complete result with ``replace``. An unreviewed
+        # value the new run did not produce is left over from an earlier run,
+        # and would otherwise sit in review with that run's value and source.
+        # Reviewed (PG-06) and CONFLICT rows are never removed.
+        removed_count = 0
+        if request.data.get("replace") is True:
+            produced = {
+                (r.get("model_name", "Company"), r.get("field_name", ""))
+                for r in records
+            }
+            stale = [
+                p.pk
+                for p in FieldProvenance.objects.filter(
+                    session=session, status=ProvenanceStatus.PENDING
+                ).only("pk", "model_name", "field_name")
+                if (p.model_name, p.field_name) not in produced
+            ]
+            if stale:
+                removed_count, _ = FieldProvenance.objects.filter(pk__in=stale).delete()
+
     return Response(
         {
             "created": created_count,
             "updated": updated_count,
+            "removed": removed_count,
             "skipped": skipped,
             "conflicts": conflicts,
         },

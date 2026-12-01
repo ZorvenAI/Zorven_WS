@@ -120,6 +120,60 @@ class TestProcessAction:
 
     @override_settings(OIA_SERVICE_TOKEN=SERVICE_TOKEN)
     @patch("apps.onboarding.tasks.dispatch_process.delay")
+    def test_forced_rerun_dispatches_on_the_same_manifest(
+        self, mock_delay, public_tenant
+    ):
+        """Re-process after a fix to extraction must run, not echo old results."""
+        user, client = _editor(public_tenant)
+        company = make_company(tenant=public_tenant, name="Force Co")
+        session = make_session(
+            company=company,
+            tenant=public_tenant,
+            status=SessionStatus.GATHERED,
+            created_by=user,
+        )
+        make_recording(
+            session=session,
+            tenant=public_tenant,
+            status=RecordingStatus.SUMMARIZED,
+        )
+        client.post(f"{SESSIONS}{session.pk}/process/")
+        # The first, unforced run uses the plain manifest key.
+        assert mock_delay.call_args.kwargs["run_id"] == ""
+
+        session.refresh_from_db()
+        session.process_job_id = "old-job"
+        session.status = SessionStatus.REVIEW_PENDING
+        session.save(update_fields=["process_job_id", "status", "updated_at"])
+
+        mock_delay.reset_mock()
+        resp = client.post(
+            f"{SESSIONS}{session.pk}/process/", {"force": True}, format="json"
+        )
+        assert resp.status_code == status.HTTP_202_ACCEPTED
+        assert resp.data["status"] == "PROCESSING"
+        mock_delay.assert_called_once()
+        # OIA deduplicates on session + manifest; without a fresh run id it
+        # returns the old job and never calls back, leaving PROCESSING.
+        assert mock_delay.call_args.kwargs["run_id"]
+
+    @override_settings(OIA_SERVICE_TOKEN=SERVICE_TOKEN)
+    def test_force_cannot_start_a_second_run_while_processing(self, public_tenant):
+        user, client = _editor(public_tenant)
+        company = make_company(tenant=public_tenant, name="Busy Co")
+        session = make_session(
+            company=company,
+            tenant=public_tenant,
+            status=SessionStatus.PROCESSING,
+            created_by=user,
+        )
+        resp = client.post(
+            f"{SESSIONS}{session.pk}/process/", {"force": True}, format="json"
+        )
+        assert resp.status_code == status.HTTP_409_CONFLICT
+
+    @override_settings(OIA_SERVICE_TOKEN=SERVICE_TOKEN)
+    @patch("apps.onboarding.tasks.dispatch_process.delay")
     def test_changed_manifest_triggers_new_run(self, mock_delay, public_tenant):
         user, client = _editor(public_tenant)
         company = make_company(tenant=public_tenant, name="Change Co")
@@ -357,3 +411,61 @@ class TestProcessCallback:
             HTTP_X_TENANT_ID=str(other_tenant.pk),
         )
         assert resp.status_code == status.HTTP_404_NOT_FOUND
+
+
+@pytest.fixture
+def oia_stub():
+    """A real HTTP server standing in for OIA's ``/v1/process``."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    keys: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            keys.append(self.headers.get("Idempotency-Key"))
+            body = json.dumps({"job_id": f"job-{len(keys)}"}).encode()
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}", keys
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_forced_dispatch_sends_a_new_idempotency_key(oia_stub, public_tenant):
+    """Same evidence, plain dispatch: same key (OIA dedups). A forced re-run
+    must send a different key, or OIA returns the old job and never calls
+    back."""
+    from apps.onboarding.tasks import dispatch_process
+
+    url, keys = oia_stub
+    session = make_session(company=make_company(public_tenant), tenant=public_tenant)
+    kwargs = dict(
+        session_id=str(session.pk),
+        tenant_id=str(public_tenant.id),
+        manifest={"recordings": []},
+        manifest_hash="h1",
+    )
+    with override_settings(OIA_SERVICE_URL=url, OIA_SERVICE_TOKEN=SERVICE_TOKEN):
+        dispatch_process.apply(kwargs=kwargs)
+        dispatch_process.apply(kwargs=kwargs)
+        dispatch_process.apply(kwargs={**kwargs, "run_id": "r1"})
+        dispatch_process.apply(kwargs={**kwargs, "run_id": "r2"})
+
+    assert keys[0] == keys[1]
+    assert len({keys[1], keys[2], keys[3]}) == 3
+    session.refresh_from_db()
+    assert session.process_job_id == "job-4"
