@@ -740,3 +740,17 @@ async def test_extracted_fields_store_the_answer_line_and_a_scored_confidence():
     problem = by_name["core_problem"]
     assert problem["confidence"] < 0.6
     assert problem["classification"] == "KEY"
+
+
+def test_the_quote_is_never_stored_even_without_line_text():
+    from app.logic.field_extractor import align_evidence
+
+    blocks = [EvidenceBlock(text="ocr text", source_type="media_ocr", media_id="m-1")]
+    refs = [
+        {"media_id": "m-1", "quote": "jane@example.com"},
+        {"recording_id": "85", "t_start": 1.0, "t_end": 2.0, "quote": "x"},
+    ]
+    aligned, _ = align_evidence(refs, blocks)
+    assert all("quote" not in r for r in aligned)
+    aligned, _ = align_evidence(refs, _meeting_blocks())
+    assert all("quote" not in r for r in aligned)

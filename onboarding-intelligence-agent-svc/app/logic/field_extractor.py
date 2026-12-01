@@ -619,7 +619,9 @@ def align_evidence(
     """
     lines = _lines(blocks)
     if not lines:
-        return evidence, 1.0
+        # The quote is model text that never went through redaction; it is
+        # for matching only and must not reach the stored span.
+        return [{k: v for k, v in r.items() if k != "quote"} for r in evidence], 1.0
 
     aligned: list[dict[str, Any]] = []
     best_support = 0.0
