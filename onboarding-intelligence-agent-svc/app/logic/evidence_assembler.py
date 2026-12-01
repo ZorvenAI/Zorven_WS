@@ -35,6 +35,10 @@ class EvidenceBlock:
     media_id: str | None = None
     compressed: bool = False
     original_token_estimate: int = 0
+    #: Per-line text with its own timestamps: ``{recording_id, t_start, t_end,
+    #: text}``. The extractor shows each line with its time so the model cites
+    #: the line it read, and checks the citation against these afterwards.
+    segments: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -454,6 +458,7 @@ class EvidenceAssembler:
 
             segments_text: list[str] = []
             spans: list[EvidenceSpan] = []
+            lines: list[dict[str, Any]] = []
             labels = build_speaker_labels(transcript)
 
             for seg in transcript:
@@ -461,13 +466,23 @@ class EvidenceAssembler:
                 if not text:
                     continue
 
-                segments_text.append(
-                    attribute_segment(text, label_for(labels, seg.get("speaker")))
-                )
+                said = attribute_segment(text, label_for(labels, seg.get("speaker")))
+                segments_text.append(said)
 
                 t_start = seg.get("t_start")
                 t_end = seg.get("t_end")
-                if t_start is not None and t_end is not None:
+                timed = t_start is not None and t_end is not None
+                # Untimed lines are still shown to the model; they just
+                # cannot be cited.
+                lines.append(
+                    {
+                        "recording_id": recording_id,
+                        "t_start": float(t_start) if timed else None,
+                        "t_end": float(t_end) if timed else None,
+                        "text": said,
+                    }
+                )
+                if timed:
                     spans.append(
                         EvidenceSpan(
                             recording_id=recording_id,
@@ -485,6 +500,7 @@ class EvidenceAssembler:
                         source_type="transcript",
                         recording_id=recording_id,
                         original_token_estimate=len(full_text) // 4,
+                        segments=lines,
                     )
                 )
 

@@ -114,6 +114,9 @@ async def _hierarchical_summarize(
     summary_text = await llm.generate(prompt, temperature=0.1)
 
     compressed_block = _reattach_spans(summary_text, all_spans)
+    # The model reads the summary, but citations are still checked against
+    # the original lines, so they travel with the compressed block.
+    compressed_block.segments = [seg for b in older for seg in b.segments]
     compressed_block.original_token_estimate = sum(
         b.original_token_estimate for b in older
     )
