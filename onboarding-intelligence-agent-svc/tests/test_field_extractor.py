@@ -754,3 +754,77 @@ def test_the_quote_is_never_stored_even_without_line_text():
     assert all("quote" not in r for r in aligned)
     aligned, _ = align_evidence(refs, _meeting_blocks())
     assert all("quote" not in r for r in aligned)
+
+
+# ── Review findings on #707 ───────────────────────────────────────────────
+
+
+def test_untimed_lines_are_still_shown_to_the_model():
+    block = _meeting_blocks()[0]
+    block.segments.append(
+        {
+            "recording_id": "85",
+            "t_start": None,
+            "t_end": None,
+            "text": "Participant: we opened in 1998",
+        }
+    )
+    text = FieldExtractor._build_evidence_text([block])
+    assert "[no time] Participant: we opened in 1998" in text
+
+
+def test_a_real_quote_cannot_vouch_for_an_invented_value():
+    from app.logic.field_extractor import align_evidence, score_confidence
+
+    ref = {"recording_id": "85", "t_start": 373.3, "quote": "enrich our community"}
+    _, support = align_evidence([ref], _meeting_blocks(), "supply-chain delays")
+    assert support == 0.0
+    assert score_confidence(0.95, support) < 0.6
+
+
+def test_a_weak_match_does_not_move_a_citation():
+    from app.logic.field_extractor import align_evidence
+
+    # One shared word with the operator's question is not enough to move a
+    # citation away from the answer line the model named.
+    ref = {
+        "recording_id": "85",
+        "t_start": 373.3,
+        "t_end": 382.0,
+        "quote": "unique flavours tonight",
+    }
+    aligned, _ = align_evidence([ref], _meeting_blocks())
+    assert aligned[0]["t_start"] == 373.3
+
+
+def test_quotes_in_other_scripts_are_matched():
+    from app.logic.field_extractor import align_evidence
+
+    seg = {
+        "recording_id": "9",
+        "t_start": 1.0,
+        "t_end": 2.0,
+        "text": "私たちの使命は 地域を 豊かにする",
+    }
+    other = {"recording_id": "9", "t_start": 5.0, "t_end": 6.0, "text": "質問 です"}
+    block = EvidenceBlock(text="", recording_id="9", segments=[other, seg])
+    ref = {"recording_id": "9", "t_start": 5.0, "quote": "地域を 豊かにする"}
+    aligned, support = align_evidence([ref], [block])
+    assert aligned[0]["t_start"] == 1.0
+    assert support == 1.0
+
+
+def test_confidence_has_no_jump_at_the_threshold():
+    from app.logic.field_extractor import score_confidence
+
+    assert abs(score_confidence(0.8, 0.499) - score_confidence(0.8, 0.5)) < 0.005
+
+
+def test_fabricated_extra_citations_lower_the_score_and_duplicates_collapse():
+    from app.logic.field_extractor import align_evidence
+
+    good = {"recording_id": "85", "t_start": 373.3, "quote": "enrich our community"}
+    bad = {"recording_id": "85", "t_start": 373.3, "quote": "artisan bakery 1950"}
+    aligned, support = align_evidence([good, good, bad], _meeting_blocks())
+    assert support < 1.0
+    assert len(aligned) == 1

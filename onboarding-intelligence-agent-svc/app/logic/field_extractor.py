@@ -122,7 +122,9 @@ class FieldExtractor:
                 valid_media_ids=valid_media_ids,
             )
             for f in grounded:
-                f.evidence, support = align_evidence(f.evidence, evidence_blocks)
+                f.evidence, support = align_evidence(
+                    f.evidence, evidence_blocks, f.value
+                )
                 f.confidence = score_confidence(f.confidence, support)
                 f.classification = self._classify_field(f.field_name, f.confidence)
             page_result.fields = grounded
@@ -549,7 +551,12 @@ class FieldExtractor:
                 # line it came from. A separate list of every span left the
                 # model to guess which time went with which line.
                 body = "\n".join(
-                    f"[{seg['t_start']:.1f}-{seg['t_end']:.1f}] {seg['text']}"
+                    (
+                        f"[{seg['t_start']:.1f}-{seg['t_end']:.1f}] {seg['text']}"
+                        if seg.get("t_start") is not None
+                        and seg.get("t_end") is not None
+                        else f"[no time] {seg['text']}"
+                    )
                     for seg in block.segments
                 )
                 parts.append(f"{header}\n{body}")
@@ -571,21 +578,31 @@ class FieldExtractor:
 
 # ── Citation alignment and confidence (source + percentage fixes) ─────────
 
-_WORD = re.compile(r"[a-z0-9']+")
+_WORD = re.compile(r"[\w']+")
 _STOPWORDS = frozenset(
     "a an and are as at be but by do for from has have i in is it its of on "
     "or our so that the their this to us was we what with you your".split()
 )
 
-#: How much of the value's words must appear in one line before that line
-#: counts as the source. Below this, the citation is kept but marked weak.
+#: How much of the quote's words must appear in one line before the citation
+#: is moved there. Below this, the citation stays on the line nearest the
+#: cited time and only the confidence reflects the weak match.
 _MIN_SUPPORT = 0.5
 
 
-def _words(text: Any) -> set[str]:
-    if not isinstance(text, str):
-        text = json.dumps(text, ensure_ascii=False, default=str)
-    return {w for w in _WORD.findall(text.lower()) if w not in _STOPWORDS}
+def _words(text: str) -> set[str]:
+    return {w for w in _WORD.findall(text.casefold()) if w not in _STOPWORDS}
+
+
+def _value_words(value: Any) -> set[str]:
+    """Words of a value's leaf strings and numbers, not its JSON keys."""
+    if isinstance(value, dict):
+        return set().union(*(_value_words(v) for v in value.values()))
+    if isinstance(value, (list, tuple)):
+        return set().union(*(_value_words(v) for v in value))
+    if value is None or isinstance(value, bool):
+        return set()
+    return _words(str(value))
 
 
 def _support(needle: set[str], line: str) -> float:
@@ -596,12 +613,25 @@ def _support(needle: set[str], line: str) -> float:
 
 
 def _lines(blocks: list[EvidenceBlock]) -> list[dict[str, Any]]:
-    return [seg for b in blocks for seg in b.segments]
+    """Lines that carry times, and so can be cited."""
+    return [
+        seg
+        for b in blocks
+        for seg in b.segments
+        if seg.get("t_start") is not None and seg.get("t_end") is not None
+    ]
+
+
+def _strip_quote(ref: dict[str, Any]) -> dict[str, Any]:
+    # The quote is model text that never went through redaction; it is for
+    # matching only and must never reach the stored span.
+    return {k: v for k, v in ref.items() if k != "quote"}
 
 
 def align_evidence(
     evidence: list[dict[str, Any]],
     blocks: list[EvidenceBlock],
+    value: Any = None,
 ) -> tuple[list[dict[str, Any]], float]:
     """Point each transcript citation at the line that actually says it.
 
@@ -609,59 +639,69 @@ def align_evidence(
     one -- most often the operator's question rather than the answer, or a
     time copied from a neighbouring line. Each transcript citation is matched
     against the real lines of its recording using the quote it gave, and
-    moved to the best-matching line. The span stored is always a real line's
-    times, never a model-invented pair.
+    moved to the best-matching line when the match is strong; otherwise it
+    stays on the line nearest the cited time. The span stored is always a
+    real line's times, never a model-invented pair.
 
-    Returns the corrected evidence and how well the best citation is
-    supported by the words of its line (0.0-1.0). Media citations and
-    evidence without per-line text pass through unchanged with support 1.0,
-    as there is nothing to check them against.
+    Returns the corrected evidence and a support score (0.0-1.0): the mean,
+    over transcript citations, of how much of each quote its line contains,
+    capped by how much of the value itself appears in the recording -- so a
+    real quote cannot vouch for an invented value. Media citations and
+    evidence without timed lines are not checked and score 1.0.
     """
     lines = _lines(blocks)
     if not lines:
-        # The quote is model text that never went through redaction; it is
-        # for matching only and must not reach the stored span.
-        return [{k: v for k, v in r.items() if k != "quote"} for r in evidence], 1.0
+        return [_strip_quote(r) for r in evidence], 1.0
 
     aligned: list[dict[str, Any]] = []
-    best_support = 0.0
-    checked = False
+    seen: set[tuple[Any, ...]] = set()
+    supports: list[float] = []
+    recordings: set[Any] = set()
     for ref in evidence:
         rec = ref.get("recording_id")
         candidates = [ln for ln in lines if ln["recording_id"] == rec]
         if ref.get("media_id") or not candidates:
-            aligned.append({k: v for k, v in ref.items() if k != "quote"})
-            continue
+            out = _strip_quote(ref)
+        else:
+            recordings.add(rec)
+            quote = _words(str(ref.get("quote") or ""))
+            cited = float(ref.get("t_start") or 0.0)
 
-        checked = True
-        quote = _words(ref.get("quote") or "")
-        cited = ref.get("t_start")
+            def distance(ln: dict[str, Any]) -> float:
+                return abs(float(ln["t_start"]) - cited)
 
-        def rank(ln: dict[str, Any]) -> tuple[float, float]:
-            # Best quote match first; ties go to the line nearest the cited
-            # time, so an exact model citation is kept as is.
-            near = -abs(ln["t_start"] - cited) if cited is not None else 0.0
-            return (_support(quote, ln["text"]), near)
-
-        best = max(candidates, key=rank)
-        support = _support(quote, best["text"])
-        if not quote:
-            # No quote to check: trust the cited time if it names a line.
-            best = min(
-                candidates,
-                key=lambda ln: abs(ln["t_start"] - (cited or 0.0)),
-            )
-            support = 0.5
-        best_support = max(best_support, support)
-        aligned.append(
-            {
+            nearest = min(candidates, key=distance)
+            if quote:
+                best = max(
+                    candidates,
+                    key=lambda ln: (_support(quote, ln["text"]), -distance(ln)),
+                )
+                support = _support(quote, best["text"])
+                if support < _MIN_SUPPORT:
+                    best = nearest
+            else:
+                # No quote to check: trust the cited time, at half credit.
+                best, support = nearest, 0.5
+            supports.append(support)
+            out = {
                 "recording_id": rec,
                 "t_start": best["t_start"],
                 "t_end": best["t_end"],
             }
-        )
+        key = tuple(sorted((k, str(v)) for k, v in out.items()))
+        if key not in seen:
+            seen.add(key)
+            aligned.append(out)
 
-    return aligned, (best_support if checked else 1.0)
+    if not supports:
+        return aligned, 1.0
+
+    score = sum(supports) / len(supports)
+    value_words = _value_words(value)
+    if value_words:
+        said = " ".join(ln["text"] for ln in lines if ln["recording_id"] in recordings)
+        score = min(score, _support(value_words, said))
+    return aligned, score
 
 
 def score_confidence(model_confidence: float, support: float) -> float:
@@ -669,12 +709,14 @@ def score_confidence(model_confidence: float, support: float) -> float:
 
     The model's number alone is not a measurement: it tends to repeat
     whatever example the prompt shows, which is how every field came out at
-    exactly 95%. Weighting it by whether the cited line really contains the
-    value gives a figure that moves with the evidence -- a value whose quote
-    cannot be found in any line can no longer score high.
+    exactly 95%. Weighting it by the support score gives a figure that moves
+    with the evidence. The factor runs continuously from 0.25 (no support)
+    through 0.75 (at ``_MIN_SUPPORT``) to 1.0 (full support), so a small
+    change in overlap never jumps a field across the review threshold.
     """
+    support = max(0.0, min(1.0, support))
     if support >= _MIN_SUPPORT:
-        factor = 0.75 + 0.25 * support
+        factor = 0.75 + 0.25 * (support - _MIN_SUPPORT) / (1 - _MIN_SUPPORT)
     else:
-        factor = 0.5 * support / _MIN_SUPPORT + 0.25
+        factor = 0.25 + 0.5 * support / _MIN_SUPPORT
     return round(max(0.0, min(1.0, model_confidence * factor)), 3)

@@ -471,21 +471,24 @@ class EvidenceAssembler:
 
                 t_start = seg.get("t_start")
                 t_end = seg.get("t_end")
-                if t_start is not None and t_end is not None:
+                timed = t_start is not None and t_end is not None
+                # Untimed lines are still shown to the model; they just
+                # cannot be cited.
+                lines.append(
+                    {
+                        "recording_id": recording_id,
+                        "t_start": float(t_start) if timed else None,
+                        "t_end": float(t_end) if timed else None,
+                        "text": said,
+                    }
+                )
+                if timed:
                     spans.append(
                         EvidenceSpan(
                             recording_id=recording_id,
                             t_start=float(t_start),
                             t_end=float(t_end),
                         )
-                    )
-                    lines.append(
-                        {
-                            "recording_id": recording_id,
-                            "t_start": float(t_start),
-                            "t_end": float(t_end),
-                            "text": said,
-                        }
                     )
 
             if segments_text:
