@@ -3684,12 +3684,32 @@ def patch_company_fields(request, pk):
     if rejected:
         logger.warning("patch_company_fields_rejected_fields: %s", rejected)
 
-    serializer = CompanyUpdateSerializer(company, data=accepted_data, partial=True)
-    serializer.is_valid(raise_exception=True)
-    serializer.save()
+    # Each field is validated on its own. All-or-nothing let one off-list
+    # value (a sales channel of "dine_in") reject every field of a run, while
+    # OIA still recorded provenance for all of them -- so review showed
+    # values the company record never received. Valid fields are saved; the
+    # rest are named, and OIA records provenance only for what was written.
+    valid: dict = {}
+    invalid: dict = {}
+    for name, value in accepted_data.items():
+        probe = CompanyUpdateSerializer(company, data={name: value}, partial=True)
+        if probe.is_valid():
+            valid[name] = value
+        else:
+            invalid[name] = probe.errors.get(name, probe.errors)
+    if invalid:
+        # Names only: the values are customer data.
+        logger.warning("patch_company_fields_invalid_fields: %s", sorted(invalid))
+    if accepted_data and not valid:
+        return Response(invalid, status=http.HTTP_400_BAD_REQUEST)
+
+    if valid:
+        serializer = CompanyUpdateSerializer(company, data=valid, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
 
     return Response(
-        {"fields_written": list(accepted_data.keys())},
+        {"fields_written": list(valid.keys()), "invalid_fields": invalid},
         status=http.HTTP_200_OK,
     )
 

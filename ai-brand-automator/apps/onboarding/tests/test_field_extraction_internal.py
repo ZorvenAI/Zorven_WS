@@ -122,6 +122,28 @@ def test_patch_company_fields_validates_shapes(tenant, company):
     assert resp.status_code == 400
 
 
+def test_patch_company_fields_saves_valid_fields_and_names_invalid(tenant, company):
+    """One off-list value must not discard the rest of a run's fields."""
+    client = _service_client(tenant)
+    url = COMPANY_FIELDS_URL.format(pk=company.pk)
+    resp = client.patch(
+        url,
+        {
+            "industry": "Restaurants",
+            "sales_channels": [{"channel": "dine_in", "notes": "Dine-in"}],
+        },
+        format="json",
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["fields_written"] == ["industry"]
+    assert set(body["invalid_fields"]) == {"sales_channels"}
+
+    company.refresh_from_db()
+    assert company.industry == "Restaurants"
+    assert not company.sales_channels
+
+
 # ── POST /internal/sessions/<pk>/provenance/bulk/ ──────────────
 
 
