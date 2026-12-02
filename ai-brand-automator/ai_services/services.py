@@ -1217,6 +1217,24 @@ class GeminiAIService:
 
         return mock_response
 
+    @staticmethod
+    def _established_block(company_data: Dict[str, Any]) -> str:
+        """Values the brand already has, for generation to stay consistent
+        with. Only the onboarding gap-fill passes them (#709); the generated
+        text must not contradict what the brand owner said in the meeting."""
+        established = company_data.get("established") or {}
+        lines = [
+            f"- {name.replace('_', ' ').title()}: {value}"
+            for name, value in established.items()
+            if value
+        ]
+        if not lines:
+            return ""
+        return (
+            "\nAlready established for this brand (stay consistent with these "
+            "and do not contradict them):\n" + "\n".join(lines) + "\n"
+        )
+
     def _build_brand_strategy_prompt(self, company_data: Dict[str, Any]) -> str:
         """Build prompt for brand strategy generation"""
         return f"""
@@ -1228,7 +1246,7 @@ class GeminiAIService:
         Target Audience: {company_data.get('target_audience', 'N/A')}
         Core Problem Solved: {company_data.get('core_problem', 'N/A')}
         Brand Voice: {company_data.get('brand_voice', 'N/A')}
-
+        {self._established_block(company_data)}
         Please provide:
         1. Vision Statement (aspirational, 1-2 sentences)
         2. Mission Statement (how you serve customers, 1-2 sentences)
@@ -1247,7 +1265,7 @@ Company Name: {company_data.get('name', 'N/A')}
 Industry: {company_data.get('industry', 'N/A')}
 Brand Voice: {company_data.get('brand_voice', 'N/A')}
 Target Audience: {company_data.get('target_audience', 'N/A')}
-
+{self._established_block(company_data)}
 Please provide the following in EXACTLY this format:
 
 Color Palette: Primary: #HEXCODE for [usage], Secondary: #HEXCODE for [usage],

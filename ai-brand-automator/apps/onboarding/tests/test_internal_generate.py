@@ -32,12 +32,17 @@ STRATEGY = ("vision_statement", "mission_statement", "values", "positioning_stat
 class _Generator:
     """Counts calls, so a test can prove the model was never reached."""
 
-    def __init__(self, result):
+    def __init__(self, result, during=None):
         self.result = result
         self.calls = 0
+        self.established = None
+        self.during = during
 
-    def __call__(self):
+    def __call__(self, established):
         self.calls += 1
+        self.established = established
+        if self.during:
+            self.during()  # something else writes while the model "runs"
         return self.result
 
 
@@ -62,9 +67,8 @@ def test_an_extracted_value_is_not_overwritten(tenant, session):  # noqa: F811
     assert co.vision_statement == "generated vision_statement"
 
 
-def test_a_field_with_provenance_is_kept_even_when_empty(tenant, session):  # noqa: F811
-    """Provenance whose value never reached the record (rejected, or the
-    reviewer is mid-edit) still means the meeting covers this field."""
+def test_a_confirmed_field_is_kept_even_when_empty(tenant, session):  # noqa: F811
+    """A reviewer's decision stands, even when it left the field empty."""
     make_provenance(
         session=session,
         tenant=tenant,
@@ -146,3 +150,80 @@ def test_the_endpoints_keep_filled_fields_without_calling_the_model(
     assert set(body["fields_kept"]) == set(fields)
     company.refresh_from_db()
     assert all(getattr(company, name) == "from the meeting" for name in fields)
+
+
+def test_pending_provenance_with_nothing_stored_does_not_block(
+    tenant, session  # noqa: F811
+):
+    """Nothing reached the profile, so there is nothing to contradict."""
+    make_provenance(
+        session=session,
+        tenant=tenant,
+        field_name="vision_statement",
+        status=ProvenanceStatus.PENDING,
+    )
+    gen = _Generator({"vision_statement": "generated"})
+
+    written, _, _ = _fill_generated_gaps(session.company, ("vision_statement",), gen)
+
+    assert written == ["vision_statement"]
+
+
+def test_a_whitespace_value_counts_as_empty(company):  # noqa: F811
+    company.messaging_guide = "  \n "
+    company.save(update_fields=["messaging_guide"])
+    gen = _Generator({"messaging_guide": "generated"})
+
+    written, _, _ = _fill_generated_gaps(company, ("messaging_guide",), gen)
+
+    assert written == ["messaging_guide"]
+
+
+def test_a_value_written_during_generation_is_not_overwritten(company):  # noqa: F811
+    """A re-run or a reviewer fills the field while the model is running."""
+    from onboarding.models import Company
+
+    def meanwhile():
+        Company.objects.filter(pk=company.pk).update(
+            mission_statement="From the meeting"
+        )
+
+    gen = _Generator(
+        {"mission_statement": "generated", "vision_statement": "generated"},
+        during=meanwhile,
+    )
+
+    written, kept, _ = _fill_generated_gaps(
+        company, ("mission_statement", "vision_statement"), gen
+    )
+
+    company.refresh_from_db()
+    assert company.mission_statement == "From the meeting"
+    assert written == ["vision_statement"] and kept == ["mission_statement"]
+
+
+def test_generation_is_given_the_values_already_in_place(company):  # noqa: F811
+    company.mission_statement = "To enrich our community"
+    company.save(update_fields=["mission_statement"])
+    gen = _Generator({"vision_statement": "generated"})
+
+    _fill_generated_gaps(company, ("mission_statement", "vision_statement"), gen)
+
+    assert gen.established == {"mission_statement": "To enrich our community"}
+
+
+def test_the_prompts_carry_established_values():
+    from ai_services.services import ai_service
+
+    data = {"name": "Pomodoro", "established": {"mission_statement": "Enrich"}}
+    for build in (
+        ai_service._build_brand_strategy_prompt,
+        ai_service._build_brand_identity_prompt,
+    ):
+        prompt = build(data)
+        assert "Mission Statement: Enrich" in prompt
+        assert "do not contradict" in prompt
+    # The user-facing generators pass no established values: prompt unchanged.
+    assert "do not contradict" not in ai_service._build_brand_strategy_prompt(
+        {"name": "Pomodoro"}
+    )

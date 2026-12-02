@@ -30,7 +30,7 @@ from app.messaging.schemas import (
 )
 from app.messaging.topics import ESCALATIONS, message_key
 from app.providers.llm import LLMProvider
-from app.services.backend_client import BackendClient
+from app.services.backend_client import generated_anything, BackendClient
 from app.skills.models import TenantContext
 
 logger = get_logger(__name__)
@@ -732,12 +732,16 @@ class ProcessExecutor:
                 result = await backend.generate_brand_strategy(
                     tenant_id=tenant_id, company_id=company_id
                 )
-                if result is not None:
+                if generated_anything(result):
                     return "brand_strategy"
                 logger.warning(
                     "autogen_strategy_failed",
                     job_id=job_id,
-                    reason="backend_returned_none",
+                    reason=(
+                        "backend_returned_none"
+                        if result is None
+                        else "all_fields_already_filled"
+                    ),
                 )
             except Exception as exc:
                 logger.warning(
@@ -752,12 +756,16 @@ class ProcessExecutor:
                 result = await backend.generate_brand_identity(
                     tenant_id=tenant_id, company_id=company_id
                 )
-                if result is not None:
+                if generated_anything(result):
                     return "brand_identity"
                 logger.warning(
                     "autogen_identity_failed",
                     job_id=job_id,
-                    reason="backend_returned_none",
+                    reason=(
+                        "backend_returned_none"
+                        if result is None
+                        else "all_fields_already_filled"
+                    ),
                 )
             except Exception as exc:
                 logger.warning(

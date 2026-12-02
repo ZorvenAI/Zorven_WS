@@ -13,7 +13,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.core.logging import get_logger
-from app.services.backend_client import BackendClient
+from app.services.backend_client import generated_anything, BackendClient
 from app.skills.base import BaseSkill
 from app.skills.models import SkillContext, SkillResult
 
@@ -58,7 +58,7 @@ class AutogenStrategyIdentity(BaseSkill):
                 result = await self._backend.generate_brand_strategy(
                     tenant_id=tenant_id, company_id=company_id
                 )
-                if result is not None:
+                if generated_anything(result):
                     generated.append("brand_strategy")
             except Exception as exc:
                 logger.warning(
@@ -71,7 +71,7 @@ class AutogenStrategyIdentity(BaseSkill):
                 result = await self._backend.generate_brand_identity(
                     tenant_id=tenant_id, company_id=company_id
                 )
-                if result is not None:
+                if generated_anything(result):
                     generated.append("brand_identity")
             except Exception as exc:
                 logger.warning(
