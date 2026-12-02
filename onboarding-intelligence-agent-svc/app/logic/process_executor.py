@@ -154,6 +154,9 @@ class ProcessExecutor:
         keys = self._redis.keys_for(tenant.tenant_id)
         job_key = keys.idempotency(f"process:job:{job_id}")
         prompt_versions: dict[str, str] = {}
+        # Set only when the run can vouch for every field (see below). Bound
+        # here so a failure before extraction still reaches the callback.
+        keep_fields: list[dict[str, str]] | None = None
 
         try:
             await self._update_job_status(job_key, job_id, JOB_STATUS_RUNNING)
@@ -300,6 +303,10 @@ class ProcessExecutor:
 
             extraction = ExtractionResult()
             company_id = evidence.company_id
+            # Fields Django refused to store, and whether the company write
+            # reached Django at all (see the write-back below).
+            rejected_fields: list[str] = []
+            company_write_ok = True
 
             if self._llm is not None and self._backend is not None:
                 # PG-01: emit plan before any tool call
@@ -355,32 +362,12 @@ class ProcessExecutor:
 
                 # Write back to Django
                 if extraction.fields_written and company_id is not None:
-                    field_values = {
-                        f["field_name"]: f["value"] for f in extraction.fields_written
-                    }
-                    await self._backend.patch_company_fields(
-                        tenant_id=tenant.tenant_id,
-                        company_id=company_id,
-                        fields=field_values,
-                    )
-
-                    provenance_records = [
-                        {
-                            "model_name": f["model_name"],
-                            "field_name": f["field_name"],
-                            "extracted_value": f["value"],
-                            "confidence": f["confidence"],
-                            "classification": f["classification"],
-                            "source_span": (
-                                f["evidence"][0] if f["evidence"] else None
-                            ),
-                        }
-                        for f in extraction.fields_written
-                    ]
-                    await self._backend.create_provenance_bulk(
+                    company_write_ok, rejected_fields = await self._write_back(
                         tenant_id=tenant.tenant_id,
                         session_id=session_id,
-                        records=provenance_records,
+                        company_id=company_id,
+                        fields_written=extraction.fields_written,
+                        job_id=job_id,
                     )
 
                 # J-05: handle conflicts — create CONFLICT provenance,
@@ -417,6 +404,8 @@ class ProcessExecutor:
                 "degraded_questions": evidence.degraded_question_ids,
                 "fields_written": len(extraction.fields_written),
                 "fields_skipped": len(extraction.fields_skipped),
+                # Names only: the values are customer data.
+                "fields_rejected": rejected_fields,
                 "conflicts": conflict_summary,
                 "dropped_ungrounded": extraction.dropped_ungrounded_total,
                 "steps_used": extraction.steps_used,
@@ -427,6 +416,11 @@ class ProcessExecutor:
 
                 DROPPED_UNGROUNDED.inc(extraction.dropped_ungrounded_total)
             cb_status = JOB_STATUS_SUCCEEDED
+            # Earlier runs' unreviewed values are removed only when this run
+            # extracted every page and wrote to a company. Django does it
+            # on the SUCCEEDED callback, so a later failure removes nothing.
+            if extraction.complete and company_id is not None and company_write_ok:
+                keep_fields = extraction.kept_fields()
 
             # ── GCS finalization: T1/T2/T3 + manifest ────────
             storage = getattr(self, "_storage", None)
@@ -537,7 +531,68 @@ class ProcessExecutor:
                 status=cb_status,
                 summary=summary,
                 prompt_versions=prompt_versions,
+                keep_fields=(
+                    keep_fields if cb_status == JOB_STATUS_SUCCEEDED else None
+                ),
             )
+
+    async def _write_back(
+        self,
+        *,
+        tenant_id: str,
+        session_id: str,
+        company_id: int,
+        fields_written: list[dict[str, Any]],
+        job_id: str,
+    ) -> tuple[bool, list[str]]:
+        """Write extracted values to the Company, then record provenance.
+
+        Provenance is recorded only for what the company record actually
+        received. A field Django rejected keeps its earlier value and earlier
+        provenance, so the two never disagree. If the write failed outright,
+        nothing is recorded.
+
+        Returns ``(company_write_ok, rejected_field_names)``; a run whose
+        write failed must not clean up earlier values.
+        """
+        assert self._backend is not None
+        field_values = {f["field_name"]: f["value"] for f in fields_written}
+        patched = await self._backend.patch_company_fields(
+            tenant_id=tenant_id,
+            company_id=company_id,
+            fields=field_values,
+        )
+        if patched is None:
+            logger.warning("process_company_write_failed", job_id=job_id)
+            return False, []
+
+        stored = set(patched.get("fields_written") or ())
+        rejected = sorted(set(field_values) - stored)
+        if rejected:
+            # Names only: the values are customer data.
+            logger.warning(
+                "process_company_write_partial", job_id=job_id, rejected=rejected
+            )
+
+        records = [
+            {
+                "model_name": f["model_name"],
+                "field_name": f["field_name"],
+                "extracted_value": f["value"],
+                "confidence": f["confidence"],
+                "classification": f["classification"],
+                "source_span": f["evidence"][0] if f["evidence"] else None,
+            }
+            for f in fields_written
+            if f["field_name"] in stored
+        ]
+        if records:
+            await self._backend.create_provenance_bulk(
+                tenant_id=tenant_id,
+                session_id=session_id,
+                records=records,
+            )
+        return True, rejected
 
     async def _update_job_status(
         self, job_key: str, job_id: str, status: JobStatus
@@ -776,8 +831,13 @@ class ProcessExecutor:
         status: str,
         summary: dict[str, Any],
         prompt_versions: dict[str, str] | None = None,
+        keep_fields: list[dict[str, str]] | None = None,
     ) -> None:
-        """POST the terminal result back to Django via BackendClient."""
+        """POST the terminal result back to Django via BackendClient.
+
+        ``keep_fields``, when given, lists every field this run has a result
+        for; Django removes the session's other unreviewed values.
+        """
         if self._backend is None:
             logger.error("process_callback_no_backend", job_id=job_id)
             return
@@ -793,6 +853,8 @@ class ProcessExecutor:
         }
         if prompt_versions:
             payload["prompt_versions"] = prompt_versions
+        if keep_fields is not None:
+            payload["keep_fields"] = keep_fields
         result = await self._backend.send_callback(
             path,
             payload,

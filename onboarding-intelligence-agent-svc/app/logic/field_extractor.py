@@ -63,6 +63,25 @@ class ExtractionResult:
     steps_used: int = 0
     dropped_ungrounded_total: int = 0
 
+    @property
+    def complete(self) -> bool:
+        """Every wizard page was extracted without error.
+
+        Only a complete result says anything about the fields it does *not*
+        contain. A page lost to an LLM outage or schema failure produced
+        nothing, which is not evidence that its fields are unsupported, so an
+        incomplete result must never be used to remove earlier values.
+        """
+        return bool(self.pages) and all(p.error is None for p in self.pages)
+
+    def kept_fields(self) -> list[dict[str, str]]:
+        """Every field this run has a result for: written, protected, or in
+        conflict. Unreviewed earlier values outside this set are stale."""
+        names = {f["field_name"] for f in self.fields_written}
+        names |= {f["field_name"] for f in self.fields_skipped}
+        names |= {c["field_name"] for c in self.conflicts}
+        return [{"model_name": "Company", "field_name": n} for n in sorted(names)]
+
 
 class FieldExtractor:
     """Extract Company fields from evidence, one wizard page at a time."""

@@ -84,17 +84,25 @@ def trigger_recording_summary(
 
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=30)
-def dispatch_process(self, *, session_id, tenant_id, manifest, manifest_hash):
+def dispatch_process(
+    self, *, session_id, tenant_id, manifest, manifest_hash, run_id=""
+):
     """Ask the OIA service to process session evidence (J-01, §10.2.2).
 
     Fire-and-forget from the process action. On 202 stores the job_id on
     the session. Retries on 5xx / connection errors; 4xx is non-retryable.
+
+    ``run_id`` is new for every dispatch. OIA deduplicates on the key, so
+    without it a run on evidence seen before would get that run's finished
+    job back and no callback would ever arrive. Celery retries reuse the
+    same kwargs, so a retry of one dispatch still shares its key.
     """
     from apps.onboarding.models import OnboardingSession
 
-    idempotency_key = hashlib.sha256(
-        f"{session_id}:{manifest_hash}".encode()
-    ).hexdigest()
+    key_source = f"{session_id}:{manifest_hash}"
+    if run_id:
+        key_source = f"{key_source}:{run_id}"
+    idempotency_key = hashlib.sha256(key_source.encode()).hexdigest()
 
     url = f"{settings.OIA_SERVICE_URL.rstrip('/')}/v1/process"
     callback_url = (
@@ -125,14 +133,14 @@ def dispatch_process(self, *, session_id, tenant_id, manifest, manifest_hash):
         try:
             raise self.retry(exc=exc)
         except self.MaxRetriesExceededError:
-            _revert_to_gathered(session_id)
+            _revert_failed_dispatch(session_id)
             return
     except requests.Timeout as exc:
         logger.warning("OIA timed out for process %s: %s", session_id, exc)
         try:
             raise self.retry(exc=exc)
         except self.MaxRetriesExceededError:
-            _revert_to_gathered(session_id)
+            _revert_failed_dispatch(session_id)
             return
 
     if resp.status_code >= 500:
@@ -140,7 +148,7 @@ def dispatch_process(self, *, session_id, tenant_id, manifest, manifest_hash):
         try:
             raise self.retry(exc=Exception(f"OIA {resp.status_code}"))
         except self.MaxRetriesExceededError:
-            _revert_to_gathered(session_id)
+            _revert_failed_dispatch(session_id)
             return
 
     if resp.status_code >= 400:
@@ -150,7 +158,7 @@ def dispatch_process(self, *, session_id, tenant_id, manifest, manifest_hash):
             resp.status_code,
             resp.text[:500],
         )
-        _revert_to_gathered(session_id)
+        _revert_failed_dispatch(session_id)
         return
 
     try:
@@ -236,17 +244,26 @@ def emit_golden_candidate(
     logger.info("Golden candidate emitted for field %s", field_name)
 
 
-def _revert_to_gathered(session_id):
-    """Revert a session from PROCESSING → GATHERED so it is not stuck."""
+def _revert_failed_dispatch(session_id):
+    """Take a session out of PROCESSING when its run never started.
+
+    A first run goes back to GATHERED; a re-run of a session with earlier
+    results goes back to REVIEW_PENDING, so those results stay in review
+    (``failed_run_target``).
+    """
     from apps.onboarding.models import OnboardingSession, SessionStatus
-    from apps.onboarding.services.session_state import transition
+    from apps.onboarding.services.session_state import (
+        failed_run_target,
+        transition,
+    )
 
     try:
         session = OnboardingSession.objects.get(
             pk=session_id, status=SessionStatus.PROCESSING
         )
-        transition(session, SessionStatus.GATHERED)
+        transition(session, failed_run_target(session))
     except OnboardingSession.DoesNotExist:
         logger.warning(
-            "revert_to_gathered: session %s not found or not PROCESSING", session_id
+            "revert_failed_dispatch: session %s not found or not PROCESSING",
+            session_id,
         )

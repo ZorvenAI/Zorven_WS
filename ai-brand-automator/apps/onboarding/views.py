@@ -114,7 +114,11 @@ from apps.onboarding.serializers import (
 from apps.onboarding.records.lifecycle import recording_is_frozen
 from apps.onboarding.records.models import FROZEN_RECORD_STATUSES, MeetingRecord
 from apps.onboarding.services.contract_details import outstanding_contract_fields
-from apps.onboarding.services.session_state import InvalidTransition, transition
+from apps.onboarding.services.session_state import (
+    InvalidTransition,
+    failed_run_target,
+    transition,
+)
 from apps.onboarding.state import TRANSITIONS
 from apps.onboarding.text import levenshtein, normalise_company_name
 from tenants.permissions import (
@@ -532,7 +536,7 @@ class OnboardingSessionViewSet(RoleBasedPermissionMixin, viewsets.ModelViewSet):
         Builds the evidence manifest, computes its hash, and fires a Celery
         task that POSTs to OIA's ``/v1/process``. AC-4: if the manifest hash
         is unchanged and a job already exists, the existing job_id is returned
-        without re-dispatching.
+        without re-dispatching -- unless ``{"force": true}`` asks for a re-run.
         """
         session = (
             self.get_queryset()
@@ -563,7 +567,18 @@ class OnboardingSessionViewSet(RoleBasedPermissionMixin, viewsets.ModelViewSet):
             json.dumps(manifest, sort_keys=True).encode()
         ).hexdigest()
 
-        if manifest_hash == session.evidence_manifest_hash and session.process_job_id:
+        # A re-run the operator asks for explicitly must run even on the same
+        # evidence: the extraction itself may have changed since (a fix to how
+        # sources and confidence are produced is useless if the old results
+        # are returned). PROCESSING is not an allowed state above, so this
+        # cannot start a second run while one is in flight.
+        force = str(request.data.get("force", "")).lower() in ("true", "1")
+
+        if (
+            not force
+            and manifest_hash == session.evidence_manifest_hash
+            and session.process_job_id
+        ):
             return Response(
                 {
                     "job_id": session.process_job_id,
@@ -574,11 +589,16 @@ class OnboardingSessionViewSet(RoleBasedPermissionMixin, viewsets.ModelViewSet):
             )
 
         session.evidence_manifest_hash = manifest_hash
+        # The previous job is finished with. Clearing its id lets the
+        # callback tell this run's result from a late one of the last run;
+        # the dispatch task stores the new id when OIA accepts the job.
+        session.process_job_id = ""
         transition(session, "PROCESSING", save=False)
         session.save(
             update_fields=[
                 "status",
                 "evidence_manifest_hash",
+                "process_job_id",
                 "updated_at",
             ]
         )
@@ -590,6 +610,11 @@ class OnboardingSessionViewSet(RoleBasedPermissionMixin, viewsets.ModelViewSet):
             tenant_id=str(session.tenant_id),
             manifest=manifest,
             manifest_hash=manifest_hash,
+            # Every dispatch is a new run with its own OIA idempotency key.
+            # Keyed on the evidence alone, evidence that returns to an
+            # earlier state would get that run's finished job back, and
+            # no callback would ever arrive.
+            run_id=uuid.uuid4().hex,
         )
 
         return Response(
@@ -3266,10 +3291,20 @@ def process_callback(request, pk):
                 status=http.HTTP_409_CONFLICT,
             )
 
-        job_id = request.data.get("job_id", "")
+        job_id = str(request.data.get("job_id", "") or "")[:64]
+        # A re-run clears process_job_id at dispatch and the dispatch task
+        # stores the new job's id. Once it is set, a callback from any other
+        # job is late or duplicated from an earlier run and must not be
+        # taken as this run's result.
+        if session.process_job_id and job_id and job_id != session.process_job_id:
+            return Response(
+                {"error": "Callback is for a job that is not the current run"},
+                status=http.HTTP_409_CONFLICT,
+            )
         if job_id:
-            session.process_job_id = str(job_id)[:64]
+            session.process_job_id = job_id
 
+        removed_count = 0
         if cb_status == "SUCCEEDED":
             summary = request.data.get("summary", {})
             recording_tiers: list = []
@@ -3335,8 +3370,16 @@ def process_callback(request, pk):
                 if rec_fields:
                     rec_fields.append("updated_at")
                     rec.save(update_fields=rec_fields)
+
+            # Only now, with the whole run known to have succeeded, are an
+            # earlier run's leftovers removed. OIA sends ``keep_fields`` only
+            # when every wizard page was extracted; a partial run sends none
+            # and removes nothing.
+            keep = request.data.get("keep_fields")
+            if isinstance(keep, list):
+                removed_count = _remove_stale_provenance(session, keep)
         else:
-            target = "GATHERED"
+            target = failed_run_target(session)
 
         try:
             transition(session, target, save=False)
@@ -3359,9 +3402,73 @@ def process_callback(request, pk):
         {
             "session_id": session.pk,
             "status": session.status,
+            "removed": removed_count,
         },
         status=http.HTTP_200_OK,
     )
+
+
+def _empty_value(field):
+    if field.null:
+        return None
+    if field.has_default():
+        return field.get_default()
+    return ""
+
+
+def _remove_stale_provenance(session, keep: list) -> int:
+    """Delete this session's unreviewed values that the run did not produce.
+
+    ``keep`` lists ``{"model_name", "field_name"}`` for every field the run
+    wrote, skipped as protected or raised a conflict on. Rows are locked and
+    re-checked as PENDING in the same transaction as the delete, so a value
+    confirmed meanwhile is never removed. A removed value is also cleared from
+    the Company record when it still holds exactly that value -- otherwise it
+    would stay in the profile with no source and no review entry.
+    """
+    kept = {
+        (str(k.get("model_name", "Company")), str(k.get("field_name", "")))
+        for k in keep
+        if isinstance(k, dict)
+    }
+    stale = [
+        p
+        for p in FieldProvenance.objects.filter(
+            session=session, status=ProvenanceStatus.PENDING
+        )
+        .select_for_update()
+        .only("pk", "model_name", "field_name", "extracted_value")
+        if (p.model_name, p.field_name) not in kept
+    ]
+    if not stale:
+        return 0
+
+    company = (
+        Company.objects.filter(pk=session.company_id).select_for_update().first()
+        if session.company_id
+        else None
+    )
+    if company is not None:
+        mapped = all_mapped_fields()
+        cleared: list[str] = []
+        for p in stale:
+            if p.model_name != "Company" or p.field_name not in mapped:
+                continue
+            if getattr(company, p.field_name, None) != p.extracted_value:
+                continue
+            setattr(
+                company,
+                p.field_name,
+                _empty_value(Company._meta.get_field(p.field_name)),
+            )
+            cleared.append(p.field_name)
+        if cleared:
+            company.save(update_fields=cleared)
+
+    removed, _ = FieldProvenance.objects.filter(
+        pk__in=[p.pk for p in stale], status=ProvenanceStatus.PENDING
+    ).delete()
+    return removed
 
 
 # ── Internal service-to-service endpoint (L-03: LIVE prompt versions) ──
@@ -3577,12 +3684,32 @@ def patch_company_fields(request, pk):
     if rejected:
         logger.warning("patch_company_fields_rejected_fields: %s", rejected)
 
-    serializer = CompanyUpdateSerializer(company, data=accepted_data, partial=True)
-    serializer.is_valid(raise_exception=True)
-    serializer.save()
+    # Each field is validated on its own. All-or-nothing let one off-list
+    # value (a sales channel of "dine_in") reject every field of a run, while
+    # OIA still recorded provenance for all of them -- so review showed
+    # values the company record never received. Valid fields are saved; the
+    # rest are named, and OIA records provenance only for what was written.
+    valid: dict = {}
+    invalid: dict = {}
+    for name, value in accepted_data.items():
+        probe = CompanyUpdateSerializer(company, data={name: value}, partial=True)
+        if probe.is_valid():
+            valid[name] = value
+        else:
+            invalid[name] = probe.errors.get(name, probe.errors)
+    if invalid:
+        # Names only: the values are customer data.
+        logger.warning("patch_company_fields_invalid_fields: %s", sorted(invalid))
+    if accepted_data and not valid:
+        return Response(invalid, status=http.HTTP_400_BAD_REQUEST)
+
+    if valid:
+        serializer = CompanyUpdateSerializer(company, data=valid, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
 
     return Response(
-        {"fields_written": list(accepted_data.keys())},
+        {"fields_written": list(valid.keys()), "invalid_fields": invalid},
         status=http.HTTP_200_OK,
     )
 

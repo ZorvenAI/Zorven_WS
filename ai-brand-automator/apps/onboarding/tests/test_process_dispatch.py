@@ -13,9 +13,16 @@ from django.test import override_settings
 from rest_framework import status
 from rest_framework.test import APIClient
 
-from apps.onboarding.models import RecordingStatus, SessionStatus
+from apps.onboarding.models import (
+    FieldProvenance,
+    OnboardingSession,
+    ProvenanceStatus,
+    RecordingStatus,
+    SessionStatus,
+)
 from apps.onboarding.tests.factories import (
     make_company,
+    make_provenance,
     make_recording,
     make_session,
 )
@@ -117,6 +124,21 @@ class TestProcessAction:
         assert resp2.data["idempotent"] is True
         assert resp2.data["job_id"] == "test-job-123"
         mock_delay.assert_not_called()
+
+    @override_settings(OIA_SERVICE_TOKEN=SERVICE_TOKEN)
+    def test_force_cannot_start_a_second_run_while_processing(self, public_tenant):
+        user, client = _editor(public_tenant)
+        company = make_company(tenant=public_tenant, name="Busy Co")
+        session = make_session(
+            company=company,
+            tenant=public_tenant,
+            status=SessionStatus.PROCESSING,
+            created_by=user,
+        )
+        resp = client.post(
+            f"{SESSIONS}{session.pk}/process/", {"force": True}, format="json"
+        )
+        assert resp.status_code == status.HTTP_409_CONFLICT
 
     @override_settings(OIA_SERVICE_TOKEN=SERVICE_TOKEN)
     @patch("apps.onboarding.tasks.dispatch_process.delay")
@@ -357,3 +379,318 @@ class TestProcessCallback:
             HTTP_X_TENANT_ID=str(other_tenant.pk),
         )
         assert resp.status_code == status.HTTP_404_NOT_FOUND
+
+
+# ── Re-runs, end to end: view -> Celery task -> real HTTP "OIA" ─────────
+
+
+@pytest.fixture
+def oia_stub():
+    """A real HTTP server standing in for OIA's ``/v1/process``."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    keys: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            keys.append(self.headers.get("Idempotency-Key"))
+            body = json.dumps({"job_id": f"job-{len(keys)}"}).encode()
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    from brand_automator.celery import app
+
+    app.conf.task_always_eager = True
+    try:
+        with override_settings(OIA_SERVICE_URL=url, OIA_SERVICE_TOKEN=SERVICE_TOKEN):
+            yield keys
+    finally:
+        app.conf.task_always_eager = False
+        server.shutdown()
+        server.server_close()
+
+
+def _processable(tenant, name):
+    user, client = _editor(tenant)
+    session = make_session(
+        company=make_company(tenant=tenant, name=name),
+        tenant=tenant,
+        status=SessionStatus.GATHERED,
+        created_by=user,
+    )
+    make_recording(session=session, tenant=tenant, status=RecordingStatus.SUMMARIZED)
+    return session, client
+
+
+def _finish(session, status_=SessionStatus.REVIEW_PENDING):
+    session.refresh_from_db()
+    session.status = status_
+    session.process_summary = {"fields_written": 3}
+    session.save(update_fields=["status", "process_summary", "updated_at"])
+
+
+def test_a_forced_rerun_on_the_same_evidence_reaches_oia_with_a_new_key(
+    oia_stub, public_tenant
+):
+    """Re-process after a fix to extraction must run, not echo old results.
+
+    Both the view's shortcut and OIA's idempotency key are keyed on the
+    evidence; a forced run has to get past both, or OIA hands back the
+    finished job and no callback ever arrives.
+    """
+    session, client = _processable(public_tenant, "Force Co")
+    client.post(f"{SESSIONS}{session.pk}/process/")
+    session.refresh_from_db()
+    assert session.process_job_id == "job-1"
+
+    _finish(session)
+    resp = client.post(
+        f"{SESSIONS}{session.pk}/process/", {"force": True}, format="json"
+    )
+
+    assert resp.status_code == status.HTTP_202_ACCEPTED
+    assert len(oia_stub) == 2 and oia_stub[0] != oia_stub[1]
+    session.refresh_from_db()
+    assert session.status == SessionStatus.PROCESSING
+    assert session.process_job_id == "job-2"
+
+
+def test_unforced_rerun_on_unchanged_evidence_stays_idempotent(oia_stub, public_tenant):
+    session, client = _processable(public_tenant, "Same Co")
+    client.post(f"{SESSIONS}{session.pk}/process/")
+    _finish(session)
+
+    resp = client.post(f"{SESSIONS}{session.pk}/process/")
+
+    assert resp.status_code == status.HTTP_200_OK
+    assert resp.data["idempotent"] is True
+    assert len(oia_stub) == 1
+
+
+def test_evidence_returning_to_an_earlier_state_still_gets_a_new_job(
+    oia_stub, public_tenant
+):
+    """A -> B -> A must not reuse run A's OIA key (stuck in PROCESSING)."""
+    session, client = _processable(public_tenant, "Toggle Co")
+    client.post(f"{SESSIONS}{session.pk}/process/")
+    first_hash = OnboardingSession.objects.get(pk=session.pk).evidence_manifest_hash
+    _finish(session)
+
+    # Evidence changes (B) and back (A): simulate by moving the stored hash.
+    OnboardingSession.objects.filter(pk=session.pk).update(evidence_manifest_hash="b")
+    client.post(f"{SESSIONS}{session.pk}/process/")
+    session.refresh_from_db()
+    assert session.evidence_manifest_hash == first_hash
+
+    assert len(oia_stub) == 2 and oia_stub[0] != oia_stub[1]
+
+
+def test_a_dispatch_retry_reuses_its_key(oia_stub, public_tenant):
+    """Celery retries pass the same kwargs, so OIA still dedups a retry."""
+    from apps.onboarding.tasks import dispatch_process
+
+    session = make_session(company=make_company(public_tenant), tenant=public_tenant)
+    kwargs = dict(
+        session_id=str(session.pk),
+        tenant_id=str(public_tenant.id),
+        manifest={"recordings": []},
+        manifest_hash="h1",
+        run_id="r1",
+    )
+    dispatch_process.apply(kwargs=kwargs)
+    dispatch_process.apply(kwargs=kwargs)
+    assert oia_stub[0] == oia_stub[1]
+
+
+def test_a_rerun_that_cannot_start_returns_to_review(public_tenant):
+    """OIA rejecting a re-run must not send a reviewed session back before
+    review: its earlier results are still there."""
+    from apps.onboarding.tasks import _revert_failed_dispatch
+
+    session = make_session(
+        company=make_company(public_tenant),
+        tenant=public_tenant,
+        status=SessionStatus.PROCESSING,
+    )
+    OnboardingSession.objects.filter(pk=session.pk).update(
+        process_summary={"fields_written": 3}
+    )
+    _revert_failed_dispatch(str(session.pk))
+    session.refresh_from_db()
+    assert session.status == SessionStatus.REVIEW_PENDING
+
+
+def test_a_first_run_that_cannot_start_returns_to_gathered(public_tenant):
+    from apps.onboarding.tasks import _revert_failed_dispatch
+
+    session = make_session(
+        company=make_company(public_tenant),
+        tenant=public_tenant,
+        status=SessionStatus.PROCESSING,
+    )
+    _revert_failed_dispatch(str(session.pk))
+    session.refresh_from_db()
+    assert session.status == SessionStatus.GATHERED
+
+
+# ── Callback: current job only, and stale-value cleanup ──────────────────
+
+
+def _callback(tenant, session, **data):
+    client = APIClient()
+    client.defaults["SERVER_NAME"] = "localhost"
+    with override_settings(OIA_SERVICE_TOKEN=SERVICE_TOKEN):
+        return client.post(
+            f"/api/v1/onboarding/internal/sessions/{session.pk}/process/callback/",
+            data={"status": "SUCCEEDED", "summary": {"n": 1}, **data},
+            format="json",
+            HTTP_X_SERVICE_TOKEN=SERVICE_TOKEN,
+            HTTP_X_TENANT_ID=str(tenant.pk),
+        )
+
+
+def _running(tenant, job_id="job-2", **company_fields):
+    company = make_company(tenant=tenant, **company_fields)
+    session = make_session(
+        company=company, tenant=tenant, status=SessionStatus.PROCESSING
+    )
+    OnboardingSession.objects.filter(pk=session.pk).update(process_job_id=job_id)
+    session.refresh_from_db()
+    return session
+
+
+def test_a_late_callback_from_an_earlier_job_is_rejected(public_tenant):
+    session = _running(public_tenant, job_id="job-2")
+
+    resp = _callback(public_tenant, session, job_id="job-1")
+
+    assert resp.status_code == status.HTTP_409_CONFLICT
+    session.refresh_from_db()
+    assert session.status == SessionStatus.PROCESSING
+    assert session.process_job_id == "job-2"
+
+
+def test_a_callback_before_the_job_id_is_stored_is_accepted(public_tenant):
+    """OIA can call back before the dispatch task stores the id."""
+    session = _running(public_tenant, job_id="")
+
+    resp = _callback(public_tenant, session, job_id="job-9")
+
+    assert resp.status_code == status.HTTP_200_OK
+    session.refresh_from_db()
+    assert session.process_job_id == "job-9"
+
+
+def test_a_failed_rerun_keeps_earlier_results_in_review(public_tenant):
+    session = _running(public_tenant)
+    OnboardingSession.objects.filter(pk=session.pk).update(
+        process_summary={"fields_written": 3}
+    )
+
+    resp = _callback(public_tenant, session, job_id="job-2", status="FAILED")
+
+    assert resp.status_code == status.HTTP_200_OK
+    session.refresh_from_db()
+    assert session.status == SessionStatus.REVIEW_PENDING
+
+
+def _prov(session, field_name, status_, value="v"):
+    return make_provenance(
+        session=session,
+        tenant=session.tenant,
+        field_name=field_name,
+        extracted_value=value,
+        status=status_,
+    )
+
+
+def test_success_removes_only_stale_unreviewed_values(public_tenant):
+    session = _running(public_tenant)
+    for name, st in [
+        ("city", ProvenanceStatus.PENDING),
+        ("industry", ProvenanceStatus.PENDING),
+        ("tagline", ProvenanceStatus.CONFIRMED),
+        ("vision_statement", ProvenanceStatus.EDITED),
+        ("mission_statement", ProvenanceStatus.CONFLICT),
+    ]:
+        _prov(session, name, st)
+
+    resp = _callback(
+        public_tenant,
+        session,
+        job_id="job-2",
+        keep_fields=[{"model_name": "Company", "field_name": "industry"}],
+    )
+
+    assert resp.status_code == status.HTTP_200_OK
+    assert resp.data["removed"] == 1
+    assert set(
+        FieldProvenance.objects.filter(session=session).values_list(
+            "field_name", flat=True
+        )
+    ) == {"industry", "tagline", "vision_statement", "mission_statement"}
+
+
+def test_a_removed_value_is_cleared_from_the_company(public_tenant):
+    session = _running(public_tenant, city="Wexford", industry="Food")
+    _prov(session, "city", ProvenanceStatus.PENDING, value="Wexford")
+    # The operator has since typed a different value: never touch it.
+    _prov(session, "industry", ProvenanceStatus.PENDING, value="Restaurants")
+
+    _callback(public_tenant, session, job_id="job-2", keep_fields=[])
+
+    session.company.refresh_from_db()
+    assert not session.company.city
+    assert session.company.industry == "Food"
+
+
+def test_an_empty_keep_list_removes_every_unreviewed_value(public_tenant):
+    """A complete run that found nothing: all earlier unreviewed values go."""
+    session = _running(public_tenant)
+    _prov(session, "city", ProvenanceStatus.PENDING)
+
+    resp = _callback(public_tenant, session, job_id="job-2", keep_fields=[])
+
+    assert resp.data["removed"] == 1
+
+
+def test_no_keep_fields_removes_nothing(public_tenant):
+    """An incomplete run (a page failed) sends no list and deletes nothing."""
+    session = _running(public_tenant)
+    _prov(session, "city", ProvenanceStatus.PENDING)
+
+    resp = _callback(public_tenant, session, job_id="job-2")
+
+    assert resp.data["removed"] == 0
+    assert FieldProvenance.objects.filter(session=session).exists()
+
+
+def test_a_failed_run_removes_nothing(public_tenant):
+    session = _running(public_tenant)
+    _prov(session, "city", ProvenanceStatus.PENDING)
+
+    _callback(public_tenant, session, job_id="job-2", status="FAILED", keep_fields=[])
+
+    assert FieldProvenance.objects.filter(session=session).exists()
+
+
+def test_cleanup_is_scoped_to_the_session(public_tenant):
+    session = _running(public_tenant)
+    other = make_session(company=make_company())
+    _prov(other, "city", ProvenanceStatus.PENDING)
+
+    _callback(public_tenant, session, job_id="job-2", keep_fields=[])
+
+    assert FieldProvenance.objects.filter(session=other).exists()
