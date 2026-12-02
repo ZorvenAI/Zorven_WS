@@ -67,3 +67,15 @@ def transition(session, target: str, *, save: bool = True):
     if save:
         session.save(update_fields=[*fields, "updated_at"])
     return session
+
+
+def failed_run_target(session) -> str:
+    """Where a PROCESSING session goes when its run fails or never starts.
+
+    A first run returns to GATHERED (§9.4). A re-run of a session that
+    already has a completed run's results returns to REVIEW_PENDING: those
+    results are untouched by the failed run, so sending the session back
+    before review would hide them. (PROCESSING -> CONFIRMED is not a legal
+    move, so a confirmed session is re-opened for review.)
+    """
+    return "REVIEW_PENDING" if session.process_summary else "GATHERED"

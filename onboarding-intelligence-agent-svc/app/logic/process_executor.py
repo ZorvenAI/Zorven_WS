@@ -154,6 +154,9 @@ class ProcessExecutor:
         keys = self._redis.keys_for(tenant.tenant_id)
         job_key = keys.idempotency(f"process:job:{job_id}")
         prompt_versions: dict[str, str] = {}
+        # Set only when the run can vouch for every field (see below). Bound
+        # here so a failure before extraction still reaches the callback.
+        keep_fields: list[dict[str, str]] | None = None
 
         try:
             await self._update_job_status(job_key, job_id, JOB_STATUS_RUNNING)
@@ -377,13 +380,10 @@ class ProcessExecutor:
                         }
                         for f in extraction.fields_written
                     ]
-                    # The complete result of this run: earlier runs'
-                    # unreviewed values it did not reproduce are dropped.
                     await self._backend.create_provenance_bulk(
                         tenant_id=tenant.tenant_id,
                         session_id=session_id,
                         records=provenance_records,
-                        replace=True,
                     )
 
                 # J-05: handle conflicts — create CONFLICT provenance,
@@ -430,6 +430,11 @@ class ProcessExecutor:
 
                 DROPPED_UNGROUNDED.inc(extraction.dropped_ungrounded_total)
             cb_status = JOB_STATUS_SUCCEEDED
+            # Earlier runs' unreviewed values are removed only when this run
+            # extracted every page and wrote to a company. Django does it
+            # on the SUCCEEDED callback, so a later failure removes nothing.
+            if extraction.complete and company_id is not None:
+                keep_fields = extraction.kept_fields()
 
             # ── GCS finalization: T1/T2/T3 + manifest ────────
             storage = getattr(self, "_storage", None)
@@ -540,6 +545,9 @@ class ProcessExecutor:
                 status=cb_status,
                 summary=summary,
                 prompt_versions=prompt_versions,
+                keep_fields=(
+                    keep_fields if cb_status == JOB_STATUS_SUCCEEDED else None
+                ),
             )
 
     async def _update_job_status(
@@ -779,8 +787,13 @@ class ProcessExecutor:
         status: str,
         summary: dict[str, Any],
         prompt_versions: dict[str, str] | None = None,
+        keep_fields: list[dict[str, str]] | None = None,
     ) -> None:
-        """POST the terminal result back to Django via BackendClient."""
+        """POST the terminal result back to Django via BackendClient.
+
+        ``keep_fields``, when given, lists every field this run has a result
+        for; Django removes the session's other unreviewed values.
+        """
         if self._backend is None:
             logger.error("process_callback_no_backend", job_id=job_id)
             return
@@ -796,6 +809,8 @@ class ProcessExecutor:
         }
         if prompt_versions:
             payload["prompt_versions"] = prompt_versions
+        if keep_fields is not None:
+            payload["keep_fields"] = keep_fields
         result = await self._backend.send_callback(
             path,
             payload,

@@ -355,28 +355,6 @@ def test_the_app_shares_one_backend_client_across_prep_and_the_gate():
     assert "backend=app.state.backend" in source
 
 
-# ── J-03: provenance write-back ────────────────────────────────────
-
-
-@pytest.mark.parametrize("replace", [True, False])
-async def test_provenance_bulk_sends_replace_only_when_asked(django_stub, replace):
-    django_stub["status"] = 200
-    django_stub["body"] = {"created": 1, "updated": 0, "removed": 0}
-    client = BackendClient(django_stub["url"], "tok", breaker=breaker())
-    records = [{"model_name": "Company", "field_name": "city"}]
-
-    await client.create_provenance_bulk(
-        tenant_id="t-1", session_id="sess-1", records=records, replace=replace
-    )
-
-    sent = django_stub["requests"][0]
-    assert "/sessions/sess-1/provenance/bulk/" in sent["path"]
-    assert sent["body"]["records"] == records
-    # A partial write (conflicts) must never carry the flag, or Django would
-    # drop every unreviewed value it does not list.
-    assert sent["body"].get("replace") is (True if replace else None)
-
-
 # ── L-03: prompt version persistence ───────────────────────────────
 
 

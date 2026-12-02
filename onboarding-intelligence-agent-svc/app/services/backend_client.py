@@ -505,19 +505,10 @@ class BackendClient:
         tenant_id: str,
         session_id: str,
         records: list[dict[str, Any]],
-        replace: bool = False,
     ) -> dict[str, Any] | None:
-        """Bulk-create FieldProvenance records (J-03).
-
-        ``replace`` marks ``records`` as a run's complete result: Django then
-        drops unreviewed values from earlier runs that this run did not
-        produce. Only the full extraction write may set it.
-        """
+        """Bulk-create FieldProvenance records (J-03)."""
         path = PROVENANCE_BULK_PATH.format(session_id=session_id)
-        payload: dict[str, Any] = {"records": records}
-        if replace:
-            payload["replace"] = True
-        return await self._post(path, payload, tenant_id=tenant_id)
+        return await self._post(path, {"records": records}, tenant_id=tenant_id)
 
     async def get_existing_provenance(
         self,
