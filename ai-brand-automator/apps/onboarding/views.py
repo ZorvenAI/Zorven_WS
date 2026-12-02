@@ -3916,6 +3916,49 @@ def get_session_provenance(request, pk):
     )
 
 
+def _fill_generated_gaps(company, fields, generate):
+    """Write generated text only into fields nothing else has filled (#709).
+
+    After PROCESS extracts what the meeting said, J-06 generation used to
+    overwrite those fields with its own text. The profile then held
+    unreviewed generated text while review showed the meeting's value and
+    source, and confirming in review confirmed nothing that was stored.
+
+    A field is left alone when it already has a value -- extracted, typed by
+    the operator, or generated earlier -- or when any session of this company
+    has provenance for it (PENDING, CONFIRMED, EDITED or CONFLICT). The
+    model is not called at all when every field is already filled.
+
+    Generated values carry no provenance: FieldProvenance requires a
+    recording, span or media source, and generated text has none.
+
+    Returns ``(written, kept, result)``.
+    """
+    with_provenance = set(
+        FieldProvenance.objects.filter(
+            session__company=company,
+            model_name="Company",
+            field_name__in=fields,
+        ).values_list("field_name", flat=True)
+    )
+    gaps = [
+        name
+        for name in fields
+        if name not in with_provenance and not getattr(company, name, None)
+    ]
+    kept = [name for name in fields if name not in gaps]
+    if not gaps:
+        return [], kept, {}
+
+    result = generate() or {}
+    written = [name for name in gaps if result.get(name)]
+    for name in written:
+        setattr(company, name, result[name])
+    if written:
+        company.save(update_fields=[*written, "updated_at"])
+    return written, kept, {name: result[name] for name in written}
+
+
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def internal_generate_brand_strategy(request, pk):
@@ -3958,24 +4001,19 @@ def internal_generate_brand_strategy(request, pk):
         "core_problem": company.core_problem,
         "brand_voice": company.brand_voice,
     }
-    result = ai_service.generate_brand_strategy(company_data)
-
-    company.vision_statement = result.get("vision_statement", "")
-    company.mission_statement = result.get("mission_statement", "")
-    company.values = result.get("values", "")
-    company.positioning_statement = result.get("positioning_statement", "")
-    company.save(
-        update_fields=[
-            "vision_statement",
-            "mission_statement",
-            "values",
-            "positioning_statement",
-            "updated_at",
-        ]
+    written, kept, result = _fill_generated_gaps(
+        company,
+        ("vision_statement", "mission_statement", "values", "positioning_statement"),
+        lambda: ai_service.generate_brand_strategy(company_data),
     )
 
     return Response(
-        {"success": True, "data": result},
+        {
+            "success": True,
+            "data": result,
+            "fields_written": written,
+            "fields_kept": kept,
+        },
         status=http.HTTP_200_OK,
     )
 
@@ -4021,22 +4059,19 @@ def internal_generate_brand_identity(request, pk):
         "brand_voice": company.brand_voice,
         "target_audience": company.target_audience,
     }
-    result = ai_service.generate_brand_identity(company_data)
-
-    company.color_palette_desc = result.get("color_palette_desc", "")
-    company.font_recommendations = result.get("font_recommendations", "")
-    company.messaging_guide = result.get("messaging_guide", "")
-    company.save(
-        update_fields=[
-            "color_palette_desc",
-            "font_recommendations",
-            "messaging_guide",
-            "updated_at",
-        ]
+    written, kept, result = _fill_generated_gaps(
+        company,
+        ("color_palette_desc", "font_recommendations", "messaging_guide"),
+        lambda: ai_service.generate_brand_identity(company_data),
     )
 
     return Response(
-        {"success": True, "data": result},
+        {
+            "success": True,
+            "data": result,
+            "fields_written": written,
+            "fields_kept": kept,
+        },
         status=http.HTTP_200_OK,
     )
 
