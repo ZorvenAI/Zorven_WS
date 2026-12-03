@@ -3916,6 +3916,76 @@ def get_session_provenance(request, pk):
     )
 
 
+def _is_blank(value) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _generation_gaps(company, fields) -> list[str]:
+    """Fields generation may fill: blank on the record, and not settled in
+    review. A CONFIRMED or EDITED value is the reviewer's decision -- even
+    an empty one -- and is never replaced. A PENDING or CONFLICT row with no
+    value on the record does not block: nothing reached the profile, so
+    there is nothing for generated text to contradict."""
+    settled = set(
+        FieldProvenance.objects.filter(
+            session__company=company,
+            model_name="Company",
+            field_name__in=fields,
+            status__in=PROTECTED_STATUSES,
+        ).values_list("field_name", flat=True)
+    )
+    return [
+        name
+        for name in fields
+        if name not in settled and _is_blank(getattr(company, name, None))
+    ]
+
+
+def _fill_generated_gaps(company, fields, generate):
+    """Write generated text only into fields nothing else has filled (#709).
+
+    After PROCESS extracts what the meeting said, J-06 generation used to
+    overwrite those fields with its own text. The profile then held
+    unreviewed generated text while review showed the meeting's value and
+    source, and confirming in review confirmed nothing that was stored.
+
+    ``generate(established)`` is given the values already in place, so the
+    text it writes stays consistent with them. It is not called at all when
+    nothing is missing.
+
+    The model call takes seconds, and a re-run or a reviewer can fill a field
+    meanwhile. So after it returns, the company row is locked and the gaps
+    are worked out again; only fields still open are written.
+
+    Generated values carry no provenance: FieldProvenance requires a
+    recording, span or media source, and generated text has none.
+
+    Returns ``(written, kept, result)``.
+    """
+    gaps = _generation_gaps(company, fields)
+    if not gaps:
+        return [], list(fields), {}
+
+    established = {
+        name: getattr(company, name)
+        for name in fields
+        if name not in gaps and not _is_blank(getattr(company, name, None))
+    }
+    result = generate(established) or {}
+
+    with db_transaction.atomic():
+        locked = Company.objects.filter(pk=company.pk).select_for_update().get()
+        still_open = set(_generation_gaps(locked, fields))
+        written = [n for n in gaps if n in still_open and not _is_blank(result.get(n))]
+        for name in written:
+            setattr(locked, name, result[name])
+        if written:
+            locked.save(update_fields=[*written, "updated_at"])
+
+    kept = [name for name in fields if name not in written]
+    return written, kept, {name: result[name] for name in written}
+
+
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def internal_generate_brand_strategy(request, pk):
@@ -3958,24 +4028,21 @@ def internal_generate_brand_strategy(request, pk):
         "core_problem": company.core_problem,
         "brand_voice": company.brand_voice,
     }
-    result = ai_service.generate_brand_strategy(company_data)
-
-    company.vision_statement = result.get("vision_statement", "")
-    company.mission_statement = result.get("mission_statement", "")
-    company.values = result.get("values", "")
-    company.positioning_statement = result.get("positioning_statement", "")
-    company.save(
-        update_fields=[
-            "vision_statement",
-            "mission_statement",
-            "values",
-            "positioning_statement",
-            "updated_at",
-        ]
+    written, kept, result = _fill_generated_gaps(
+        company,
+        ("vision_statement", "mission_statement", "values", "positioning_statement"),
+        lambda established: ai_service.generate_brand_strategy(
+            {**company_data, "established": established}
+        ),
     )
 
     return Response(
-        {"success": True, "data": result},
+        {
+            "success": True,
+            "data": result,
+            "fields_written": written,
+            "fields_kept": kept,
+        },
         status=http.HTTP_200_OK,
     )
 
@@ -4021,22 +4088,21 @@ def internal_generate_brand_identity(request, pk):
         "brand_voice": company.brand_voice,
         "target_audience": company.target_audience,
     }
-    result = ai_service.generate_brand_identity(company_data)
-
-    company.color_palette_desc = result.get("color_palette_desc", "")
-    company.font_recommendations = result.get("font_recommendations", "")
-    company.messaging_guide = result.get("messaging_guide", "")
-    company.save(
-        update_fields=[
-            "color_palette_desc",
-            "font_recommendations",
-            "messaging_guide",
-            "updated_at",
-        ]
+    written, kept, result = _fill_generated_gaps(
+        company,
+        ("color_palette_desc", "font_recommendations", "messaging_guide"),
+        lambda established: ai_service.generate_brand_identity(
+            {**company_data, "established": established}
+        ),
     )
 
     return Response(
-        {"success": True, "data": result},
+        {
+            "success": True,
+            "data": result,
+            "fields_written": written,
+            "fields_kept": kept,
+        },
         status=http.HTTP_200_OK,
     )
 

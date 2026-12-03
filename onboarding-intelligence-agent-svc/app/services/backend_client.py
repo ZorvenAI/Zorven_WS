@@ -74,6 +74,19 @@ TIMEOUT_S = 5.0
 GENERATE_TIMEOUT_S = 45.0
 
 
+def generated_anything(result: dict[str, Any] | None) -> bool:
+    """Whether a generate-strategy/identity reply wrote any field.
+
+    Django fills empty fields only (#709) and answers 200 with
+    ``fields_written: []`` when everything was already filled. That is not
+    a generation. A reply without the key comes from an older backend that
+    always overwrote, so it still counts.
+    """
+    if result is None:
+        return False
+    return bool(result.get("fields_written", True))
+
+
 class BackendClient:
     """The agent's HTTP client for Django."""
 

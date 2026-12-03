@@ -315,6 +315,35 @@ async def test_uses_existing_generate_identity_endpoint(django_stub):
     )
 
 
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ({"success": True, "fields_written": ["vision_statement"]}, True),
+        # #709: everything was already filled -- a 200, but nothing generated.
+        ({"success": True, "fields_written": [], "fields_kept": ["v"]}, False),
+        # An older backend always overwrote and never sent the key.
+        ({"success": True, "data": {"vision_statement": "v"}}, True),
+    ],
+)
+async def test_a_generation_counts_only_when_fields_were_written(
+    django_stub, body, expected
+):
+    from app.services.backend_client import generated_anything
+
+    django_stub["body"] = body
+    client = BackendClient(django_stub["url"], "tok", breaker=breaker())
+
+    result = await client.generate_brand_strategy(tenant_id="t-1", company_id=1)
+
+    assert generated_anything(result) is expected
+
+
+def test_a_failed_generation_never_counts():
+    from app.services.backend_client import generated_anything
+
+    assert generated_anything(None) is False
+
+
 async def test_generate_returns_none_on_server_error(django_stub):
     """Generate call returns None when the backend errors."""
     django_stub["status"] = 500
