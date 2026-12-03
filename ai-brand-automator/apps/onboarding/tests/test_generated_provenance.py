@@ -10,8 +10,13 @@ turns it into an extracted row.
 
 from __future__ import annotations
 
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
 import pytest
 from django.db import IntegrityError, transaction
+from django.test import override_settings
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -379,3 +384,155 @@ def test_generation_never_leaves_unreviewed_generated_text(public_tenant, states
             for p in generated_rows.values()
         )
         transaction.set_rollback(True)
+
+
+# ── review fixes ────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def oia_stub():
+    """A real local HTTP server standing in for OIA's skill endpoint."""
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            seen.append(json.loads(self.rfile.read(length) or b"{}"))
+            body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}", seen
+    server.shutdown()
+
+
+@pytest.mark.parametrize("origin", ["GENERATED", "EXTRACTED"])
+def test_only_extracted_edits_feed_the_golden_dataset(public_tenant, oia_stub, origin):
+    from brand_automator.celery import app
+
+    url, seen = oia_stub
+    admin = member(public_tenant, Membership.Role.ADMIN, f"gold_{origin}")
+    sess = make_session(tenant=public_tenant)
+    if origin == "GENERATED":
+        row = _generated(sess, classification=FieldClassification.SECONDARY)
+    else:
+        row = make_provenance(session=sess, field_name="vision_statement")
+
+    eager = app.conf.task_always_eager
+    app.conf.task_always_eager = True
+    try:
+        with override_settings(OIA_SERVICE_URL=url):
+            resp = client_for(admin, public_tenant).post(
+                f"{PROVENANCE}{row.pk}/edit/",
+                {"final_value": "Admin's own words"},
+                format="json",
+            )
+    finally:
+        app.conf.task_always_eager = eager
+
+    assert resp.status_code == 200
+    assert len(seen) == (0 if origin == "GENERATED" else 1)
+
+
+def test_generation_leaves_a_conflict_alone(session):  # noqa: F811
+    """A dispute over a reviewer's decision waits for a person."""
+    make_provenance(
+        session=session,
+        field_name="messaging_guide",
+        extracted_value="",
+        status=ProvenanceStatus.CONFLICT,
+    )
+    gen = _Generator({"messaging_guide": "generated"})
+
+    written, kept, _ = _fill_generated_gaps(
+        session.company, ("messaging_guide",), gen, session
+    )
+
+    assert written == [] and kept == ["messaging_guide"] and gen.calls == 0
+    row = FieldProvenance.objects.get(session=session, field_name="messaging_guide")
+    assert row.status == ProvenanceStatus.CONFLICT
+    assert row.origin == ProvenanceOrigin.EXTRACTED
+
+
+@pytest.mark.parametrize("body", [[1], "x", 3])
+def test_a_body_that_is_not_an_object_is_treated_as_empty(
+    tenant, company, session, body  # noqa: F811
+):
+    for name in STRATEGY:
+        setattr(company, name, "filled")
+    company.save(update_fields=list(STRATEGY))
+
+    resp = _service_client(tenant).post(
+        STRATEGY_URL.format(pk=company.pk), body, format="json"
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["fields_written"] == []
+
+
+def test_a_closed_session_is_refused(tenant, company):  # noqa: F811
+    closed = make_session(
+        company=company, tenant=tenant, status=SessionStatus.COMPLETED
+    )
+
+    resp = _service_client(tenant).post(
+        STRATEGY_URL.format(pk=company.pk), {"session_id": closed.pk}, format="json"
+    )
+
+    assert resp.status_code == 409
+
+
+@pytest.mark.django_db(transaction=True)
+def test_losing_the_race_to_extraction_writes_nothing():
+    """Two real connections. Extraction inserts the row inside an open
+    transaction; generation, not seeing it, inserts too and blocks on the
+    unique index. When extraction commits, generation gets IntegrityError,
+    and its value and row roll back together instead of a 500."""
+    from django.db import connections
+
+    sess = make_session()
+    co = sess.company
+    inserted, release = threading.Event(), threading.Event()
+
+    def extraction():
+        try:
+            with transaction.atomic():
+                FieldProvenance.objects.create(
+                    session=sess,
+                    tenant=sess.tenant,
+                    model_name="Company",
+                    field_name="vision_statement",
+                    extracted_value="heard",
+                    source_span=evidence_span(),
+                )
+                inserted.set()
+                release.wait(10)
+        finally:
+            connections.close_all()
+
+    worker = threading.Thread(target=extraction)
+    worker.start()
+    assert inserted.wait(10)
+
+    def generate(established):
+        # Let extraction commit shortly after generation starts writing.
+        threading.Timer(1.0, release.set).start()
+        return {"vision_statement": "generated"}
+
+    written, kept, _ = _fill_generated_gaps(co, ("vision_statement",), generate, sess)
+    worker.join(10)
+
+    assert written == [] and kept == ["vision_statement"]
+    co.refresh_from_db()
+    assert not co.vision_statement
+    row = FieldProvenance.objects.get(session=sess, field_name="vision_statement")
+    assert row.origin == ProvenanceOrigin.EXTRACTED
+    assert row.extracted_value == "heard"

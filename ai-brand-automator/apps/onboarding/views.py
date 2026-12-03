@@ -1607,6 +1607,12 @@ class FieldProvenanceViewSet(
             classification=row.classification,
         )
 
+        # The golden dataset scores the extraction prompt against what the
+        # reviewer decided. A generated row's text came from the generation
+        # prompt, so an edit to it says nothing about extraction (#709).
+        if row.origin == ProvenanceOrigin.GENERATED:
+            return Response(self.get_serializer(row).data)
+
         normalised = distance / max(len(extracted_text), len(final_text), 1)
 
         from apps.onboarding.tasks import emit_golden_candidate
@@ -3938,15 +3944,16 @@ def _is_blank(value) -> bool:
 def _generation_gaps(company, fields) -> list[str]:
     """Fields generation may fill: blank on the record, and not settled in
     review. A CONFIRMED or EDITED value is the reviewer's decision -- even
-    an empty one -- and is never replaced. A PENDING or CONFLICT row with no
-    value on the record does not block: nothing reached the profile, so
-    there is nothing for generated text to contradict."""
+    an empty one -- and is never replaced. A CONFLICT row is a dispute over
+    such a decision, waiting for a person; generating over it would erase
+    both. A PENDING row with no value on the record does not block: nothing
+    reached the profile, so there is nothing to contradict."""
     settled = set(
         FieldProvenance.objects.filter(
             session__company=company,
             model_name="Company",
             field_name__in=fields,
-            status__in=PROTECTED_STATUSES,
+            status__in=(*PROTECTED_STATUSES, ProvenanceStatus.CONFLICT),
         ).values_list("field_name", flat=True)
     )
     return [
@@ -3954,6 +3961,12 @@ def _generation_gaps(company, fields) -> list[str]:
         for name in fields
         if name not in settled and _is_blank(getattr(company, name, None))
     ]
+
+
+def _request_body(request) -> dict:
+    """The JSON body as a dict; anything else (a list, a scalar) as empty."""
+    data = request.data
+    return data if isinstance(data, dict) else {}
 
 
 def _generation_session(request, company, tenant):
@@ -3965,7 +3978,7 @@ def _generation_session(request, company, tenant):
     bug this exists to prevent (#709).
     """
     scope = Q(tenant=tenant) | Q(tenant__isnull=True)
-    session_id = (request.data or {}).get("session_id")
+    session_id = _request_body(request).get("session_id")
     if session_id not in (None, ""):
         try:
             session_pk = int(session_id)
@@ -3983,7 +3996,15 @@ def _generation_session(request, company, tenant):
                 {"error": "Session not found for this company"},
                 status=http.HTTP_404_NOT_FOUND,
             )
+        if session.status in TERMINAL_STATUSES:
+            # Nobody reviews a closed session; rows filed there would sit
+            # PENDING forever with their text already on the profile.
+            return None, Response(
+                {"error": "Session is closed"},
+                status=http.HTTP_409_CONFLICT,
+            )
         return session, None
+    # unique_active_session_per_company: at most one matches.
     session = (
         OnboardingSession.objects.filter(scope, company=company)
         .exclude(status__in=TERMINAL_STATUSES)
@@ -3998,7 +4019,7 @@ def _generation_classification(request, fields) -> dict:
     A field OIA did not classify is KEY: an admin signing off text nobody
     said is the safe side of the mistake.
     """
-    given = (request.data or {}).get("classification")
+    given = _request_body(request).get("classification")
     given = given if isinstance(given, dict) else {}
     return {
         name: (
@@ -4044,6 +4065,24 @@ def _fill_generated_gaps(company, fields, generate, session, classification=None
     }
     result = generate(established) or {}
 
+    try:
+        written = _write_generated(
+            company, fields, gaps, result, session, classification
+        )
+    except IntegrityError:
+        # Extraction inserted a row for one of these fields after we read
+        # (unique_provenance_per_field). The whole write rolled back, value
+        # and rows together; the meeting now speaks for that field, and the
+        # next run fills any other gap.
+        logger.info("generation lost race to extraction: company=%s", company.pk)
+        written = []
+
+    kept = [name for name in fields if name not in written]
+    return written, kept, {name: result[name] for name in written}
+
+
+def _write_generated(company, fields, gaps, result, session, classification):
+    """Write the generated values and their review rows in one transaction."""
     with db_transaction.atomic():
         locked = Company.objects.filter(pk=company.pk).select_for_update().get()
         still_open = set(_generation_gaps(locked, fields))
@@ -4076,9 +4115,7 @@ def _fill_generated_gaps(company, fields, generate, session, classification=None
                     for name in written
                 ],
             )
-
-    kept = [name for name in fields if name not in written]
-    return written, kept, {name: result[name] for name in written}
+    return written
 
 
 @api_view(["POST"])
