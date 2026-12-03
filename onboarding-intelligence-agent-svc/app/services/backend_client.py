@@ -28,6 +28,7 @@ from app.circuit_breaker.breaker import (
     CircuitBreakerOpen,
 )
 from app.core.logging import get_logger
+from app.logic.field_types import KEY_FIELDS
 
 if TYPE_CHECKING:
     from app.cache.outbox import OutboxWriter
@@ -72,6 +73,32 @@ TIMEOUT_S = 5.0
 
 #: SKL-OIA-12 budget is 90 s for both calls. 45 s each leaves headroom.
 GENERATE_TIMEOUT_S = 45.0
+
+
+STRATEGY_FIELDS = (
+    "vision_statement",
+    "mission_statement",
+    "values",
+    "positioning_statement",
+)
+IDENTITY_FIELDS = ("color_palette_desc", "font_recommendations", "messaging_guide")
+
+
+def generate_body(fields: tuple[str, ...], session_id: str | None) -> dict[str, Any]:
+    """Body for generate-strategy/identity (#709).
+
+    ``session_id`` names the session the generated values are reviewed in.
+    The KEY list lives here in OIA, so the classification travels with the
+    request rather than being duplicated in Django.
+    """
+    body: dict[str, Any] = {
+        "classification": {
+            name: "KEY" if name in KEY_FIELDS else "SECONDARY" for name in fields
+        }
+    }
+    if session_id:
+        body["session_id"] = session_id
+    return body
 
 
 def generated_anything(result: dict[str, Any] | None) -> bool:
@@ -556,12 +583,15 @@ class BackendClient:
         return bool(body and body.get("stored"))
 
     async def generate_brand_strategy(
-        self, *, tenant_id: str, company_id: int
+        self, *, tenant_id: str, company_id: int, session_id: str | None = None
     ) -> dict[str, Any] | None:
         """Trigger brand strategy generation (J-06, SKL-OIA-12)."""
         path = GENERATE_STRATEGY_PATH.format(company_id=company_id)
         return await self._post(
-            path, {}, tenant_id=tenant_id, timeout=GENERATE_TIMEOUT_S
+            path,
+            generate_body(STRATEGY_FIELDS, session_id),
+            tenant_id=tenant_id,
+            timeout=GENERATE_TIMEOUT_S,
         )
 
     async def finalize_stuck_session(
@@ -602,12 +632,15 @@ class BackendClient:
         )
 
     async def generate_brand_identity(
-        self, *, tenant_id: str, company_id: int
+        self, *, tenant_id: str, company_id: int, session_id: str | None = None
     ) -> dict[str, Any] | None:
         """Trigger brand identity generation (J-06, SKL-OIA-12)."""
         path = GENERATE_IDENTITY_PATH.format(company_id=company_id)
         return await self._post(
-            path, {}, tenant_id=tenant_id, timeout=GENERATE_TIMEOUT_S
+            path,
+            generate_body(IDENTITY_FIELDS, session_id),
+            tenant_id=tenant_id,
+            timeout=GENERATE_TIMEOUT_S,
         )
 
     async def replay_entry(self, entry: dict[str, Any]) -> bool:

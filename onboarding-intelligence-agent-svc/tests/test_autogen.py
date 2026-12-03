@@ -42,17 +42,21 @@ class FakeBackend:
         self.configured = True
 
     async def generate_brand_strategy(
-        self, *, tenant_id: str, company_id: int
+        self, *, tenant_id: str, company_id: int, session_id: str | None = None
     ) -> dict[str, Any] | None:
-        self.strategy_calls.append({"tenant_id": tenant_id, "company_id": company_id})
+        self.strategy_calls.append(
+            {"tenant_id": tenant_id, "company_id": company_id, "session_id": session_id}
+        )
         if self._strategy_error:
             raise self._strategy_error
         return self._strategy_result
 
     async def generate_brand_identity(
-        self, *, tenant_id: str, company_id: int
+        self, *, tenant_id: str, company_id: int, session_id: str | None = None
     ) -> dict[str, Any] | None:
-        self.identity_calls.append({"tenant_id": tenant_id, "company_id": company_id})
+        self.identity_calls.append(
+            {"tenant_id": tenant_id, "company_id": company_id, "session_id": session_id}
+        )
         if self._identity_error:
             raise self._identity_error
         return self._identity_result
@@ -206,3 +210,18 @@ async def test_wf2_failure_does_not_fail_process():
     )
 
     assert generated == []
+
+
+async def test_auto_generate_passes_the_session_through() -> None:
+    """#709: Django files generated values for review in this session."""
+    backend = FakeBackend(
+        strategy_result={"success": True}, identity_result={"success": True}
+    )
+    ex = _executor(backend)
+
+    await ex._auto_generate(
+        tenant_id="t-1", company_id=42, options={}, job_id="j-1", session_id="6"
+    )
+
+    assert backend.strategy_calls[0]["session_id"] == "6"
+    assert backend.identity_calls[0]["session_id"] == "6"

@@ -235,6 +235,7 @@ class FieldProvenanceSerializer(serializers.ModelSerializer):
             "extracted_value",
             "final_value",
             "classification",
+            "origin",
             "confidence",
             "source_recording",
             "source_span",

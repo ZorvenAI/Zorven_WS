@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { Check, FileText, Image, Loader2, X } from 'lucide-react';
+import { Check, FileText, Image, Loader2, Sparkles, X } from 'lucide-react';
 import type {
   FieldProvenanceRow,
   FieldClassification,
@@ -110,6 +110,15 @@ export default function ProvenanceCard({
         >
           {row.status}
         </span>
+        {row.origin === 'GENERATED' && (
+          <span
+            className="inline-flex items-center gap-1 rounded bg-fuchsia-500/20 px-1.5 py-0.5 text-xs font-medium text-fuchsia-300"
+            title="Written by the AI, not said in the meeting. Check it before confirming."
+          >
+            <Sparkles className="h-3 w-3" aria-hidden />
+            AI-generated
+          </span>
+        )}
       </div>
 
       <p className="mb-3 whitespace-pre-wrap text-sm text-brand-silver">

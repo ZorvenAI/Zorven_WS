@@ -80,6 +80,7 @@ from apps.onboarding.models import (
     MeetingRecording,
     MeetingStatus,
     OnboardingSession,
+    ProvenanceOrigin,
     ProvenanceStatus,
     Question,
     QuestionCategory,
@@ -90,6 +91,7 @@ from apps.onboarding.models import (
     RecordingStatus,
     ResearchBrief,
     ScheduledMeeting,
+    TERMINAL_STATUSES,
     SessionStatus,
     WorkflowTarget,
     depth_from,
@@ -114,6 +116,7 @@ from apps.onboarding.serializers import (
 from apps.onboarding.records.lifecycle import recording_is_frozen
 from apps.onboarding.records.models import FROZEN_RECORD_STATUSES, MeetingRecord
 from apps.onboarding.services.contract_details import outstanding_contract_fields
+from apps.onboarding.services.provenance import write_provenance
 from apps.onboarding.services.session_state import (
     InvalidTransition,
     failed_run_target,
@@ -3433,8 +3436,15 @@ def _remove_stale_provenance(session, keep: list) -> int:
     }
     stale = [
         p
+        # Generated rows are never "stale": ``keep`` lists what extraction
+        # produced, and generation is not extraction. Removing them here
+        # would erase every generated value at the end of the run that made
+        # it (#709). They leave the queue by review, or when a later
+        # extraction turns them into extracted rows.
         for p in FieldProvenance.objects.filter(
-            session=session, status=ProvenanceStatus.PENDING
+            session=session,
+            status=ProvenanceStatus.PENDING,
+            origin=ProvenanceOrigin.EXTRACTED,
         )
         .select_for_update()
         .only("pk", "model_name", "field_name", "extracted_value")
@@ -3827,6 +3837,9 @@ def create_provenance_bulk(request, pk):
                 existing.source_span = source_span
                 existing.source_recording = source_recording
                 existing.source_media = source_media
+                # The meeting now backs this value: an AI-generated row it
+                # replaces becomes an extracted one (#709).
+                existing.origin = ProvenanceOrigin.EXTRACTED
                 existing.status = ProvenanceStatus.PENDING
                 existing.save(
                     update_fields=[
@@ -3836,6 +3849,7 @@ def create_provenance_bulk(request, pk):
                         "source_span",
                         "source_recording",
                         "source_media",
+                        "origin",
                         "status",
                         "updated_at",
                     ]
@@ -3853,6 +3867,7 @@ def create_provenance_bulk(request, pk):
                     source_span=source_span,
                     source_recording=source_recording,
                     source_media=source_media,
+                    origin=ProvenanceOrigin.EXTRACTED,
                     status=ProvenanceStatus.PENDING,
                 )
                 created_count += 1
@@ -3941,7 +3956,61 @@ def _generation_gaps(company, fields) -> list[str]:
     ]
 
 
-def _fill_generated_gaps(company, fields, generate):
+def _generation_session(request, company, tenant):
+    """The session a generated value is reviewed in, or ``(None, response)``.
+
+    OIA sends ``session_id``; it must belong to this company and tenant. An
+    older OIA sends nothing, so fall back to the company's one active session
+    -- and with none, generate nothing: a value with no review entry is the
+    bug this exists to prevent (#709).
+    """
+    scope = Q(tenant=tenant) | Q(tenant__isnull=True)
+    session_id = (request.data or {}).get("session_id")
+    if session_id not in (None, ""):
+        try:
+            session_pk = int(session_id)
+        except (TypeError, ValueError):
+            session_pk = None
+        session = (
+            OnboardingSession.objects.filter(
+                scope, pk=session_pk, company=company
+            ).first()
+            if session_pk is not None
+            else None
+        )
+        if session is None:
+            return None, Response(
+                {"error": "Session not found for this company"},
+                status=http.HTTP_404_NOT_FOUND,
+            )
+        return session, None
+    session = (
+        OnboardingSession.objects.filter(scope, company=company)
+        .exclude(status__in=TERMINAL_STATUSES)
+        .first()
+    )
+    return session, None
+
+
+def _generation_classification(request, fields) -> dict:
+    """KEY or SECONDARY per field, as OIA (which owns the KEY list) says.
+
+    A field OIA did not classify is KEY: an admin signing off text nobody
+    said is the safe side of the mistake.
+    """
+    given = (request.data or {}).get("classification")
+    given = given if isinstance(given, dict) else {}
+    return {
+        name: (
+            FieldClassification.SECONDARY
+            if given.get(name) == FieldClassification.SECONDARY
+            else FieldClassification.KEY
+        )
+        for name in fields
+    }
+
+
+def _fill_generated_gaps(company, fields, generate, session, classification=None):
     """Write generated text only into fields nothing else has filled (#709).
 
     After PROCESS extracts what the meeting said, J-06 generation used to
@@ -3957,14 +4026,16 @@ def _fill_generated_gaps(company, fields, generate):
     meanwhile. So after it returns, the company row is locked and the gaps
     are worked out again; only fields still open are written.
 
-    Generated values carry no provenance: FieldProvenance requires a
-    recording, span or media source, and generated text has none.
+    Every value written gets a PENDING ``GENERATED`` review row on
+    ``session``, in the same transaction, so generated text never reaches
+    the profile unreviewed. With no session nothing is generated at all.
 
     Returns ``(written, kept, result)``.
     """
-    gaps = _generation_gaps(company, fields)
+    gaps = _generation_gaps(company, fields) if session is not None else []
     if not gaps:
         return [], list(fields), {}
+    classification = classification or {}
 
     established = {
         name: getattr(company, name)
@@ -3981,6 +4052,30 @@ def _fill_generated_gaps(company, fields, generate):
             setattr(locked, name, result[name])
         if written:
             locked.save(update_fields=[*written, "updated_at"])
+            # Sources and score are cleared explicitly: a PENDING extracted
+            # row whose value never reached the profile may be replaced
+            # here, and a generated row may not cite the meeting.
+            write_provenance(
+                session,
+                [
+                    {
+                        "model_name": "Company",
+                        "field_name": name,
+                        "extracted_value": result[name],
+                        "final_value": None,
+                        "classification": classification.get(
+                            name, FieldClassification.KEY
+                        ),
+                        "confidence": None,
+                        "source_recording": None,
+                        "source_span": None,
+                        "source_media": None,
+                        "origin": ProvenanceOrigin.GENERATED,
+                        "status": ProvenanceStatus.PENDING,
+                    }
+                    for name in written
+                ],
+            )
 
     kept = [name for name in fields if name not in written]
     return written, kept, {name: result[name] for name in written}
@@ -4028,12 +4123,23 @@ def internal_generate_brand_strategy(request, pk):
         "core_problem": company.core_problem,
         "brand_voice": company.brand_voice,
     }
+    session, error = _generation_session(request, company, tenant)
+    if error is not None:
+        return error
+    fields = (
+        "vision_statement",
+        "mission_statement",
+        "values",
+        "positioning_statement",
+    )
     written, kept, result = _fill_generated_gaps(
         company,
-        ("vision_statement", "mission_statement", "values", "positioning_statement"),
+        fields,
         lambda established: ai_service.generate_brand_strategy(
             {**company_data, "established": established}
         ),
+        session,
+        _generation_classification(request, fields),
     )
 
     return Response(
@@ -4088,12 +4194,18 @@ def internal_generate_brand_identity(request, pk):
         "brand_voice": company.brand_voice,
         "target_audience": company.target_audience,
     }
+    session, error = _generation_session(request, company, tenant)
+    if error is not None:
+        return error
+    fields = ("color_palette_desc", "font_recommendations", "messaging_guide")
     written, kept, result = _fill_generated_gaps(
         company,
-        ("color_palette_desc", "font_recommendations", "messaging_guide"),
+        fields,
         lambda established: ai_service.generate_brand_identity(
             {**company_data, "established": established}
         ),
+        session,
+        _generation_classification(request, fields),
     )
 
     return Response(

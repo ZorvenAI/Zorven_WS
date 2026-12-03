@@ -35,6 +35,8 @@ class AutogenStrategyIdentity(BaseSkill):
 
     async def run(self, context: SkillContext) -> SkillResult:
         company_id = context.input_context.get("company_id")
+        raw_session = context.input_context.get("session_id")
+        session_id = str(raw_session) if raw_session is not None else None
         tenant_id = context.tenant_context.tenant_id
 
         if company_id is None:
@@ -56,7 +58,9 @@ class AutogenStrategyIdentity(BaseSkill):
         if auto_strategy:
             try:
                 result = await self._backend.generate_brand_strategy(
-                    tenant_id=tenant_id, company_id=company_id
+                    tenant_id=tenant_id,
+                    company_id=company_id,
+                    session_id=session_id,
                 )
                 if generated_anything(result):
                     generated.append("brand_strategy")
@@ -69,7 +73,9 @@ class AutogenStrategyIdentity(BaseSkill):
         if auto_identity:
             try:
                 result = await self._backend.generate_brand_identity(
-                    tenant_id=tenant_id, company_id=company_id
+                    tenant_id=tenant_id,
+                    company_id=company_id,
+                    session_id=session_id,
                 )
                 if generated_anything(result):
                     generated.append("brand_identity")
