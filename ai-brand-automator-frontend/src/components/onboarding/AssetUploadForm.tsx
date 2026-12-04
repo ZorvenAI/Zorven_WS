@@ -7,18 +7,10 @@ import { getPipelineStatusConfig, PipelineStatus } from '@/types/assets';
 import { AllFilesModal } from '@/components/ui/AllFilesModal';
 import { useWizardProvenance } from '@/hooks/useWizardProvenance';
 import ProvenanceBadge from '@/components/onboarding/ProvenanceBadge';
+import { SALES_CHANNEL_OPTIONS } from '@/lib/provenance-format';
 
 const POLLING_INTERVAL = 5000;
 const LIMIT_OPTIONS = [3, 6, 9] as const;
-
-const SALES_CHANNEL_OPTIONS = [
-  { value: 'online_store', label: 'Online Store' },
-  { value: 'marketplace', label: 'Marketplace' },
-  { value: 'retail', label: 'Retail' },
-  { value: 'wholesale', label: 'Wholesale' },
-  { value: 'direct', label: 'Direct Sales' },
-  { value: 'social', label: 'Social Commerce' },
-] as const;
 
 const CURRENCY_OPTIONS = ['INR', 'USD', 'EUR', 'GBP', 'AUD', 'CAD'] as const;
 const PERIOD_OPTIONS = ['monthly', 'quarterly', 'annually'] as const;

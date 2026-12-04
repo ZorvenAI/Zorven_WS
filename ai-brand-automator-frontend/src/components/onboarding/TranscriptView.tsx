@@ -29,6 +29,45 @@ export interface TranscriptViewProps {
   currentTime: number;
   onSeek: (t: number) => void;
   initialTime?: number;
+  /**
+   * The span a reviewed field was taken from. When given, the segment(s) it
+   * points at are marked "Source" and centred, and playback-follow is off:
+   * the source panel has no playback, so a "now playing" tint would only
+   * point at the wrong line.
+   */
+  sourceSpan?: { t_start: number; t_end: number } | null;
+}
+
+/** Spans and segments come from the same STT timestamps; allow float noise. */
+const SPAN_EPSILON = 0.05;
+
+/**
+ * Indices of the segments a source span refers to.
+ *
+ * 1. Segments whose start and end both match the span. With two microphones
+ *    the same speech is often two segments with the same times, so this can
+ *    return more than one.
+ * 2. Otherwise, segments lying wholly inside the span.
+ * 3. Otherwise none, and the caller keeps its time-based behaviour.
+ */
+export function findSourceSegments(
+  segments: TranscriptSegment[],
+  span: { t_start: number; t_end: number },
+  eps = SPAN_EPSILON,
+): number[] {
+  const exact: number[] = [];
+  const inside: number[] = [];
+  segments.forEach((s, i) => {
+    if (
+      Math.abs(s.t_start - span.t_start) <= eps &&
+      Math.abs(s.t_end - span.t_end) <= eps
+    ) {
+      exact.push(i);
+    } else if (s.t_start >= span.t_start - eps && s.t_end <= span.t_end + eps) {
+      inside.push(i);
+    }
+  });
+  return exact.length > 0 ? exact : inside;
 }
 
 interface SearchMatch {
@@ -106,6 +145,7 @@ export default function TranscriptView({
   currentTime,
   onSeek,
   initialTime,
+  sourceSpan,
 }: TranscriptViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const segmentRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -134,8 +174,21 @@ export default function TranscriptView({
     return -1;
   }, [segments, currentTime]);
 
+  const spanStart = sourceSpan?.t_start;
+  const spanEnd = sourceSpan?.t_end;
+  const sourceIndices = useMemo(
+    () =>
+      spanStart == null || spanEnd == null
+        ? []
+        : findSourceSegments(segments, { t_start: spanStart, t_end: spanEnd }),
+    [segments, spanStart, spanEnd],
+  );
+  const sourceSet = useMemo(() => new Set(sourceIndices), [sourceIndices]);
+  const showingSource = sourceIndices.length > 0;
+  const following = autoFollow && !showingSource;
+
   useEffect(() => {
-    if (!autoFollow || currentSegmentIndex < 0) return;
+    if (!following || currentSegmentIndex < 0) return;
     const el = segmentRefs.current.get(currentSegmentIndex);
     if (!el || !containerRef.current) return;
 
@@ -152,9 +205,22 @@ export default function TranscriptView({
         scrollTimerRef.current = null;
       }
     };
-  }, [currentSegmentIndex, autoFollow]);
+  }, [currentSegmentIndex, following]);
 
   useEffect(() => {
+    if (!showingSource) return;
+    const el = segmentRefs.current.get(sourceIndices[0]);
+    if (!el) return;
+    programmaticScroll.current = true;
+    el.scrollIntoView({ behavior: 'auto', block: 'center' });
+    const t = setTimeout(() => {
+      programmaticScroll.current = false;
+    }, 300);
+    return () => clearTimeout(t);
+  }, [showingSource, sourceIndices]);
+
+  useEffect(() => {
+    if (showingSource) return;
     if (initialTime == null || segments.length === 0) return;
     const idx = segments.findIndex(
       (s) => s.t_start <= initialTime && s.t_end > initialTime,
@@ -163,7 +229,7 @@ export default function TranscriptView({
       const el = segmentRefs.current.get(idx);
       el?.scrollIntoView({ behavior: 'auto', block: 'center' });
     }
-  }, [initialTime, segments]);
+  }, [initialTime, segments, showingSource]);
 
   const handleScroll = useCallback(() => {
     if (programmaticScroll.current) return;
@@ -302,7 +368,8 @@ export default function TranscriptView({
         aria-label="Transcript"
       >
         {segments.map((seg, i) => {
-          const isCurrent = i === currentSegmentIndex;
+          const isSource = sourceSet.has(i);
+          const isCurrent = !showingSource && i === currentSegmentIndex;
           return (
             <div
               key={`${i}-${seg.t_start}-${seg.t_end}`}
@@ -312,10 +379,14 @@ export default function TranscriptView({
               }}
               role="listitem"
               data-testid="transcript-segment"
+              data-source={isSource ? 'true' : undefined}
+              aria-current={isSource ? 'true' : undefined}
               className={`flex gap-2 border-l-2 px-2 py-1.5 transition-colors ${
-                isCurrent
-                  ? 'border-brand-electric bg-brand-electric/10'
-                  : 'border-transparent hover:bg-white/5'
+                isSource
+                  ? 'rounded border-amber-400 bg-amber-400/10 ring-1 ring-amber-400/70'
+                  : isCurrent
+                    ? 'border-brand-electric bg-brand-electric/10'
+                    : 'border-transparent hover:bg-white/5'
               }`}
               style={{
                 contentVisibility: 'auto',
@@ -341,6 +412,11 @@ export default function TranscriptView({
                 >
                   {speakerLabel(seg.speaker, seg.speaker_name)}
                 </span>
+                {isSource && (
+                  <span className="ml-2 rounded bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-300">
+                    Source
+                  </span>
+                )}
 
                 {/* Text */}
                 <p className="mt-0.5 text-sm leading-relaxed text-white/90">
@@ -364,7 +440,7 @@ export default function TranscriptView({
       </div>
 
       {/* Return to current position */}
-      {!autoFollow && currentSegmentIndex >= 0 && (
+      {!showingSource && !autoFollow && currentSegmentIndex >= 0 && (
         <button
           type="button"
           onClick={returnToCurrentPosition}

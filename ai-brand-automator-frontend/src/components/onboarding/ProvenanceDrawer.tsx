@@ -5,6 +5,7 @@ import { X } from 'lucide-react';
 
 import TranscriptView from '@/components/onboarding/TranscriptView';
 import {
+  formatTime,
   getRecordingTranscript,
   type FieldProvenanceRow,
   type TranscriptSegment,
@@ -107,12 +108,23 @@ export default function ProvenanceDrawer({
                 </p>
               )}
               {!loading && !error && segments.length > 0 && (
-                <TranscriptView
-                  segments={segments}
-                  currentTime={initialTime}
-                  onSeek={handleSeek}
-                  initialTime={initialTime}
-                />
+                <>
+                  {row.source_span && (
+                    <p className="mb-2 text-xs text-brand-silver">
+                      <span className="mr-1.5 inline-block h-2 w-2 rounded-sm bg-amber-400" aria-hidden />
+                      Highlighted: where this was said (
+                      {formatTime(row.source_span.t_start)}–
+                      {formatTime(row.source_span.t_end)})
+                    </p>
+                  )}
+                  <TranscriptView
+                    segments={segments}
+                    currentTime={initialTime}
+                    onSeek={handleSeek}
+                    initialTime={initialTime}
+                    sourceSpan={row.source_span}
+                  />
+                </>
               )}
               {!loading && !error && segments.length === 0 && (
                 <p className="text-sm text-brand-silver">
