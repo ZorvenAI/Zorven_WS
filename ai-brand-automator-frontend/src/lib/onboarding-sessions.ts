@@ -36,6 +36,7 @@ export type SessionStatus =
   | 'ARCHIVED';
 
 export interface OnboardingSessionSummary {
+  /** Numeric on the wire; normalised to a string on the way in (#714). */
   id: string;
   company: string | null;
   company_name: string | null;
@@ -311,8 +312,22 @@ async function getList<T>(path: string): Promise<T[]> {
   return itemsOf<T>(await response.json());
 }
 
+/**
+ * The API sends a session's `id` as a number; the frontend treats it as a
+ * string everywhere — compared with the `?session=` URL param, put into
+ * paths. Left as a number, `6 !== "6"` deselected a session the moment its
+ * own click pushed the URL (#714). Every function returning a session runs
+ * it through here, so `OnboardingSessionSummary.id: string` holds.
+ */
+export function normaliseSession<T extends { id: string | number }>(
+  session: T,
+): T & { id: string } {
+  return { ...session, id: String(session.id) };
+}
+
 export async function listSessions(): Promise<OnboardingSessionSummary[]> {
-  return getList<OnboardingSessionSummary>(`${BASE}/sessions/`);
+  const sessions = await getList<OnboardingSessionSummary>(`${BASE}/sessions/`);
+  return sessions.map(normaliseSession);
 }
 
 export async function listRecordings(): Promise<MeetingRecordingSummary[]> {
@@ -818,7 +833,7 @@ export async function submitReview(
   if (!response.ok) {
     throw new Error(`API ${response.status}: ${await response.text()}`);
   }
-  return (await response.json()) as SessionDetail;
+  return normaliseSession((await response.json()) as SessionDetail);
 }
 
 // ── Process dispatch (J-01) ──────────────────────────────────────────
@@ -831,7 +846,7 @@ export async function getSessionDetail(
   if (!response.ok) {
     throw new Error(`API ${response.status}: ${await response.text()}`);
   }
-  return (await response.json()) as SessionDetail;
+  return normaliseSession((await response.json()) as SessionDetail);
 }
 
 /** Dispatch PROCESS for a session (J-01, §10.2.2). */

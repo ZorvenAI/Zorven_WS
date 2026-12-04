@@ -16,10 +16,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { apiClient } from '@/lib/api';
+import fc from 'fast-check';
+
 import {
   getApprovedQuestionnaire,
+  getSessionDetail,
   listRecordings,
   listSessions,
+  normaliseSession,
   wizardDeepLink,
 } from '@/lib/onboarding-sessions';
 
@@ -189,5 +193,58 @@ describe('getApprovedQuestionnaire', () => {
     await getApprovedQuestionnaire('a b&c');
 
     expect(mockedGet.mock.calls[0][0]).toContain('session=a%20b%26c');
+  });
+});
+
+// ── #714 · session ids are strings once inside the frontend ────────────────
+
+/** Exactly what Django returned for session 6 on 2026-12-03 (ids numeric). */
+const DJANGO_SESSION = {
+  id: 6,
+  tenant: 11,
+  company: 10,
+  company_name: 'Pomodoro',
+  status: 'REVIEW_PENDING',
+  escalated_from: null,
+  questionnaire: null,
+  created_at: '2026-12-02T15:00:00Z',
+  updated_at: '2026-12-02T18:00:00Z',
+};
+
+describe('session ids (#714)', () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  it('listSessions returns string ids when the api sends numbers', async () => {
+    mockedGet.mockResolvedValue(
+      responseOf({ count: 1, next: null, previous: null, results: [DJANGO_SESSION] }),
+    );
+
+    const [session] = await listSessions();
+
+    expect(session.id).toBe('6');
+    // The comparison that deselected a freshly clicked session.
+    expect(session.id === new URLSearchParams('session=6').get('session')).toBe(true);
+    expect(session.company_name).toBe('Pomodoro');
+  });
+
+  it('getSessionDetail returns a string id too', async () => {
+    mockedGet.mockResolvedValue(responseOf({ ...DJANGO_SESSION, legal_next_states: [] }));
+
+    await expect(getSessionDetail('6')).resolves.toMatchObject({ id: '6' });
+  });
+
+  it('a normalised id always survives the trip through the url', () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(fc.nat(), fc.stringMatching(/^[0-9]{1,12}$/)),
+        (id) => {
+          const normalised = normaliseSession({ id }).id;
+          expect(normalised).toBe(String(id));
+          const fromUrl = new URLSearchParams({ session: normalised }).get('session');
+          expect(fromUrl === normalised).toBe(true);
+        },
+      ),
+      { numRuns: 200 },
+    );
   });
 });
