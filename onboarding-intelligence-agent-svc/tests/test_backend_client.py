@@ -506,3 +506,39 @@ async def test_an_unreachable_backend_yields_an_empty_vocabulary():
     client = BackendClient("http://127.0.0.1:1", "tok", breaker=breaker())
 
     assert await client.field_vocabulary_detail(tenant_id="t-1") == ([], [])
+
+
+# ── #709: generated values are filed for review in a session ────────
+
+
+async def test_generate_sends_session_and_classification(django_stub):
+    django_stub["body"] = {"success": True, "fields_written": []}
+    client = BackendClient(django_stub["url"], "tok", breaker=breaker())
+
+    await client.generate_brand_strategy(tenant_id="t-1", company_id=42, session_id="6")
+    await client.generate_brand_identity(tenant_id="t-1", company_id=42, session_id="6")
+
+    strategy, identity = (r["body"] for r in django_stub["requests"])
+    assert strategy["session_id"] == "6"
+    # Strategy fields define the brand: an admin signs them off.
+    assert set(strategy["classification"].values()) == {"KEY"}
+    assert set(strategy["classification"]) == {
+        "vision_statement",
+        "mission_statement",
+        "values",
+        "positioning_statement",
+    }
+    assert identity["classification"] == {
+        "color_palette_desc": "SECONDARY",
+        "font_recommendations": "SECONDARY",
+        "messaging_guide": "SECONDARY",
+    }
+
+
+async def test_generate_without_a_session_omits_it(django_stub):
+    django_stub["body"] = {"success": True, "fields_written": []}
+    client = BackendClient(django_stub["url"], "tok", breaker=breaker())
+
+    await client.generate_brand_strategy(tenant_id="t-1", company_id=42)
+
+    assert "session_id" not in django_stub["requests"][0]["body"]

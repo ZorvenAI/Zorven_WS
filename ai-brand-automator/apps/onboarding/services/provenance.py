@@ -24,7 +24,11 @@ from dataclasses import dataclass
 
 from django.db import transaction
 
-from apps.onboarding.models import FieldProvenance, ProvenanceStatus
+from apps.onboarding.models import (
+    FieldProvenance,
+    ProvenanceOrigin,
+    ProvenanceStatus,
+)
 
 
 @dataclass(frozen=True)
@@ -68,6 +72,9 @@ def write_provenance(session, rows: list[dict]) -> WriteResult:
     }
 
     for row in rows:
+        # A row with sources replacing an AI-generated one must stop being
+        # GENERATED, or the source constraint refuses it (#709).
+        row = {"origin": ProvenanceOrigin.EXTRACTED, **row}
         key = (row["model_name"], row["field_name"])
         current = existing.get(key)
 

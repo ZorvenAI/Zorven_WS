@@ -58,7 +58,7 @@ def test_an_extracted_value_is_not_overwritten(tenant, session):  # noqa: F811
     )
     gen = _Generator({name: f"generated {name}" for name in STRATEGY})
 
-    written, kept, _ = _fill_generated_gaps(co, STRATEGY, gen)
+    written, kept, _ = _fill_generated_gaps(co, STRATEGY, gen, session)
 
     co.refresh_from_db()
     assert co.mission_statement == "To enrich our community"
@@ -77,48 +77,52 @@ def test_a_confirmed_field_is_kept_even_when_empty(tenant, session):  # noqa: F8
     )
     gen = _Generator({name: "generated" for name in STRATEGY})
 
-    written, kept, _ = _fill_generated_gaps(session.company, STRATEGY, gen)
+    written, kept, _ = _fill_generated_gaps(session.company, STRATEGY, gen, session)
 
     assert "vision_statement" in kept and "vision_statement" not in written
 
 
-def test_a_value_typed_by_the_operator_is_kept(company):  # noqa: F811
+def test_a_value_typed_by_the_operator_is_kept(company, session):  # noqa: F811
     company.positioning_statement = "Typed by hand"
     company.save(update_fields=["positioning_statement"])
     gen = _Generator({name: "generated" for name in STRATEGY})
 
-    _fill_generated_gaps(company, STRATEGY, gen)
+    _fill_generated_gaps(company, STRATEGY, gen, session)
 
     company.refresh_from_db()
     assert company.positioning_statement == "Typed by hand"
 
 
-def test_the_model_is_not_called_when_nothing_is_missing(company):  # noqa: F811
+def test_the_model_is_not_called_when_nothing_is_missing(
+    company, session  # noqa: F811
+):
     for name in STRATEGY:
         setattr(company, name, "already here")
     company.save(update_fields=list(STRATEGY))
     gen = _Generator({})
 
-    written, kept, result = _fill_generated_gaps(company, STRATEGY, gen)
+    written, kept, result = _fill_generated_gaps(company, STRATEGY, gen, session)
 
     assert gen.calls == 0
     assert written == [] and set(kept) == set(STRATEGY) and result == {}
 
 
-def test_another_companys_provenance_does_not_count(tenant, company):  # noqa: F811
+def test_another_companys_provenance_does_not_count(
+    tenant, company, session  # noqa: F811
+):
     other = make_session(company=make_company())
     make_provenance(session=other, field_name="vision_statement")
     gen = _Generator({"vision_statement": "generated"})
 
-    written, _, _ = _fill_generated_gaps(company, ("vision_statement",), gen)
+    written, _, _ = _fill_generated_gaps(company, ("vision_statement",), gen, session)
 
     assert written == ["vision_statement"]
 
 
-def test_an_empty_generated_value_writes_nothing(company):  # noqa: F811
+def test_an_empty_generated_value_writes_nothing(company, session):  # noqa: F811
     gen = _Generator({"vision_statement": ""})
 
-    written, _, _ = _fill_generated_gaps(company, ("vision_statement",), gen)
+    written, _, _ = _fill_generated_gaps(company, ("vision_statement",), gen, session)
 
     assert written == []
 
@@ -134,7 +138,7 @@ def test_an_empty_generated_value_writes_nothing(company):  # noqa: F811
     ],
 )
 def test_the_endpoints_keep_filled_fields_without_calling_the_model(
-    tenant, company, url, fields  # noqa: F811
+    tenant, company, session, url, fields  # noqa: F811
 ):
     """End to end through the real view. Every field is filled, so the
     response proves nothing was generated -- and no model call is made."""
@@ -164,22 +168,26 @@ def test_pending_provenance_with_nothing_stored_does_not_block(
     )
     gen = _Generator({"vision_statement": "generated"})
 
-    written, _, _ = _fill_generated_gaps(session.company, ("vision_statement",), gen)
+    written, _, _ = _fill_generated_gaps(
+        session.company, ("vision_statement",), gen, session
+    )
 
     assert written == ["vision_statement"]
 
 
-def test_a_whitespace_value_counts_as_empty(company):  # noqa: F811
+def test_a_whitespace_value_counts_as_empty(company, session):  # noqa: F811
     company.messaging_guide = "  \n "
     company.save(update_fields=["messaging_guide"])
     gen = _Generator({"messaging_guide": "generated"})
 
-    written, _, _ = _fill_generated_gaps(company, ("messaging_guide",), gen)
+    written, _, _ = _fill_generated_gaps(company, ("messaging_guide",), gen, session)
 
     assert written == ["messaging_guide"]
 
 
-def test_a_value_written_during_generation_is_not_overwritten(company):  # noqa: F811
+def test_a_value_written_during_generation_is_not_overwritten(
+    company, session  # noqa: F811
+):
     """A re-run or a reviewer fills the field while the model is running."""
     from onboarding.models import Company
 
@@ -194,7 +202,7 @@ def test_a_value_written_during_generation_is_not_overwritten(company):  # noqa:
     )
 
     written, kept, _ = _fill_generated_gaps(
-        company, ("mission_statement", "vision_statement"), gen
+        company, ("mission_statement", "vision_statement"), gen, session
     )
 
     company.refresh_from_db()
@@ -202,12 +210,16 @@ def test_a_value_written_during_generation_is_not_overwritten(company):  # noqa:
     assert written == ["vision_statement"] and kept == ["mission_statement"]
 
 
-def test_generation_is_given_the_values_already_in_place(company):  # noqa: F811
+def test_generation_is_given_the_values_already_in_place(
+    company, session  # noqa: F811
+):
     company.mission_statement = "To enrich our community"
     company.save(update_fields=["mission_statement"])
     gen = _Generator({"vision_statement": "generated"})
 
-    _fill_generated_gaps(company, ("mission_statement", "vision_statement"), gen)
+    _fill_generated_gaps(
+        company, ("mission_statement", "vision_statement"), gen, session
+    )
 
     assert gen.established == {"mission_statement": "To enrich our community"}
 

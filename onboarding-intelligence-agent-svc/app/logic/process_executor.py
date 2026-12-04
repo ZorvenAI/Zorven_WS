@@ -390,6 +390,7 @@ class ProcessExecutor:
                     company_id=company_id,
                     options=options,
                     job_id=job_id,
+                    session_id=session_id,
                 )
 
             summary: dict[str, Any] = {
@@ -709,8 +710,12 @@ class ProcessExecutor:
         company_id: int,
         options: dict[str, Any],
         job_id: str,
+        session_id: str | None = None,
     ) -> list[str]:
-        """J-06: trigger brand strategy/identity generation after extraction."""
+        """J-06: trigger brand strategy/identity generation after extraction.
+
+        ``session_id`` is where Django files the generated values for review.
+        """
         generated: list[str] = []
         try:
             opts = ProcessOptions(**options) if options else ProcessOptions()
@@ -730,7 +735,7 @@ class ProcessExecutor:
         async def _try_strategy() -> str | None:
             try:
                 result = await backend.generate_brand_strategy(
-                    tenant_id=tenant_id, company_id=company_id
+                    tenant_id=tenant_id, company_id=company_id, session_id=session_id
                 )
                 if generated_anything(result):
                     return "brand_strategy"
@@ -754,7 +759,7 @@ class ProcessExecutor:
         async def _try_identity() -> str | None:
             try:
                 result = await backend.generate_brand_identity(
-                    tenant_id=tenant_id, company_id=company_id
+                    tenant_id=tenant_id, company_id=company_id, session_id=session_id
                 )
                 if generated_anything(result):
                     return "brand_identity"

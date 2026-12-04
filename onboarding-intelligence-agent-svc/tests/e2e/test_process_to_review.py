@@ -33,7 +33,7 @@ class StubBackend:
         self.calls: list[str] = []
 
     async def generate_brand_strategy(
-        self, *, tenant_id: str, company_id: int
+        self, *, tenant_id: str, company_id: int, session_id: str | None = None
     ) -> dict[str, Any]:
         self.calls.append("brand_strategy")
         return {
@@ -47,7 +47,7 @@ class StubBackend:
         }
 
     async def generate_brand_identity(
-        self, *, tenant_id: str, company_id: int
+        self, *, tenant_id: str, company_id: int, session_id: str | None = None
     ) -> dict[str, Any]:
         self.calls.append("brand_identity")
         return {

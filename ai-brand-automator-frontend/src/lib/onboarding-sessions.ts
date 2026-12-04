@@ -710,6 +710,9 @@ export type FieldClassification = 'KEY' | 'SECONDARY';
 
 export type ProvenanceStatus = 'PENDING' | 'CONFIRMED' | 'EDITED' | 'CONFLICT';
 
+/** EXTRACTED: heard in the meeting. GENERATED: written by the AI (#709). */
+export type ProvenanceOrigin = 'EXTRACTED' | 'GENERATED';
+
 export interface FieldProvenanceRow {
   id: number;
   session: number;
@@ -718,6 +721,8 @@ export interface FieldProvenanceRow {
   extracted_value: unknown;
   final_value: unknown;
   classification: FieldClassification;
+  /** Absent from backends older than #709; treat as EXTRACTED. */
+  origin?: ProvenanceOrigin;
   confidence: number | null;
   source_recording: number | null;
   source_span: ProvenanceSourceSpan | null;

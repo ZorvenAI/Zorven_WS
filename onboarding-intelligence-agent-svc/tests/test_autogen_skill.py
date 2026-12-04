@@ -37,14 +37,14 @@ class FakeBackend:
         self.configured = configured
 
     async def generate_brand_strategy(
-        self, *, tenant_id: str, company_id: int
+        self, *, tenant_id: str, company_id: int, session_id: str | None = None
     ) -> dict[str, Any] | None:
         if self._strategy_error:
             raise self._strategy_error
         return self._strategy_result
 
     async def generate_brand_identity(
-        self, *, tenant_id: str, company_id: int
+        self, *, tenant_id: str, company_id: int, session_id: str | None = None
     ) -> dict[str, Any] | None:
         if self._identity_error:
             raise self._identity_error
