@@ -1666,8 +1666,10 @@ def _write_reviewed_value(row) -> None:
     if row.model_name != "Company" or row.field_name not in writable:
         return
     company = (
-        Company.objects.select_for_update()
-        .filter(onboarding_sessions=row.session_id)
+        # Scoped through the row, which ``edit`` fetched from the
+        # tenant-scoped queryset: the session's own company, nothing wider.
+        Company.objects.filter(pk=row.session.company_id)
+        .select_for_update()
         .first()
     )
     if company is None:
@@ -3753,8 +3755,8 @@ def _patch_company_fields_locked(request, tenant, pk):
     that started before the edit cannot write over it.
     """
     company = (
-        Company.objects.select_for_update()
-        .filter(Q(tenant=tenant) | Q(tenant__isnull=True), pk=pk)
+        Company.objects.filter(Q(tenant=tenant) | Q(tenant__isnull=True), pk=pk)
+        .select_for_update()
         .first()
     )
     if company is None:
