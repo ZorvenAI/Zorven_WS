@@ -21,8 +21,10 @@ export default defineConfig({
     '**/meeting-view.spec.ts',
     '**/recorder.spec.ts',
     '**/resumable-upload.spec.ts',
-    // Needs the local docker backend and a real session; CI has neither.
-    ...(process.env.E2E_LIVE_STACK ? ['**/review-display.spec.ts'] : []),
+    // Need the local docker backend and a real session; CI has neither.
+    ...(process.env.E2E_LIVE_STACK
+      ? ['**/review-display.spec.ts', '**/session-select.spec.ts']
+      : []),
   ],
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
