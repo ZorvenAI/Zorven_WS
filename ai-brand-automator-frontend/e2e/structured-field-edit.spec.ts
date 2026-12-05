@@ -141,6 +141,13 @@ test.beforeAll(() => {
   snapshot = snapshotRows();
 });
 
+// Each test starts from the rows as found: an EDITED row has no Edit button
+// (ProvenanceCard allows editing PENDING, CONFIRMED and CONFLICT only), so a
+// test after the budget edit would otherwise have nothing to click.
+test.beforeEach(() => {
+  if (snapshot) restoreRows(snapshot);
+});
+
 test.afterAll(() => {
   if (snapshot) restoreRows(snapshot);
 });
