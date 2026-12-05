@@ -101,6 +101,73 @@ function restoreRows(saved: string): void {
   );
 }
 
+/**
+ * The profile's copy of the two fields (#719: an Admin's review edit writes
+ * them). JSON-encoded so it restores exactly.
+ */
+function snapshotCompany(): string {
+  return djangoShell(
+    [
+      'import json',
+      'from apps.onboarding.models import OnboardingSession',
+      `c = OnboardingSession.objects.get(pk=${SESSION_ID}).company`,
+      `print("E2E_COMPANY=" + json.dumps({"pk": c.pk, "fields": {n: getattr(c, n) for n in ${JSON.stringify([...FIELDS])}}}))`,
+    ].join('\n'),
+    'E2E_COMPANY',
+  );
+}
+
+/**
+ * Restored with save(), not update(): post_save re-queues the RAG sync, so
+ * the index gets the original values back after the edit's sync.
+ */
+function restoreCompany(saved: string): void {
+  djangoShell(
+    [
+      'import json',
+      'from onboarding.models import Company',
+      `snap = json.loads(${JSON.stringify(saved)})`,
+      'c = Company.objects.get(pk=snap["pk"])',
+      'for name, value in snap["fields"].items():',
+      '    setattr(c, name, value)',
+      'c.save(update_fields=[*snap["fields"], "updated_at"])',
+      'print("E2E_RESTORED=ok")',
+    ].join('\n'),
+    'E2E_RESTORED',
+  );
+}
+
+function profileValue(field: (typeof FIELDS)[number]): unknown {
+  return JSON.parse(
+    djangoShell(
+      [
+        'import json',
+        'from apps.onboarding.models import OnboardingSession',
+        `c = OnboardingSession.objects.get(pk=${SESSION_ID}).company`,
+        `print("E2E_VALUE=" + json.dumps(c.${field}))`,
+      ].join('\n'),
+      'E2E_VALUE',
+    ),
+  );
+}
+
+interface Snapshot {
+  rows: string;
+  company: string;
+}
+
+function restoreAll(saved: Snapshot): void {
+  restoreRows(saved.rows);
+  restoreCompany(saved.company);
+}
+
+/** A pending file from before #719 holds only the rows' JSON array. */
+function readPending(text: string): { rows: string; company: string | null } {
+  const parsed: unknown = JSON.parse(text);
+  if (Array.isArray(parsed)) return { rows: text, company: null };
+  return parsed as Snapshot;
+}
+
 const OIA_CONTAINER =
   process.env.E2E_OIA_CONTAINER ?? 'ai-brand-automator-onboarding-intelligence';
 
@@ -136,7 +203,7 @@ function assertNoDownstreamSideEffects(): void {
 }
 
 let auth: Auth;
-let snapshot = '';
+let snapshot: Snapshot | null = null;
 
 test.describe.configure({ mode: 'serial' });
 test.setTimeout(120_000);
@@ -152,24 +219,26 @@ const PENDING_RESTORE = join(tmpdir(), `zorven-e2e-712-session-${SESSION_ID}.jso
 test.beforeAll(() => {
   assertNoDownstreamSideEffects();
   if (existsSync(PENDING_RESTORE)) {
-    restoreRows(readFileSync(PENDING_RESTORE, 'utf8'));
+    const pending = readPending(readFileSync(PENDING_RESTORE, 'utf8'));
+    restoreRows(pending.rows);
+    if (pending.company) restoreCompany(pending.company);
     rmSync(PENDING_RESTORE);
   }
   auth = mintTokens();
-  snapshot = snapshotRows();
-  writeFileSync(PENDING_RESTORE, snapshot);
+  snapshot = { rows: snapshotRows(), company: snapshotCompany() };
+  writeFileSync(PENDING_RESTORE, JSON.stringify(snapshot));
 });
 
-// Each test starts from the rows as found: an EDITED row has no Edit button
-// (ProvenanceCard allows editing PENDING, CONFIRMED and CONFLICT only), so a
-// test after the budget edit would otherwise have nothing to click.
+// Each test starts from the rows (and profile) as found: an EDITED row has no
+// Edit button (ProvenanceCard allows editing PENDING, CONFIRMED and CONFLICT
+// only), so a test after the budget edit would otherwise have nothing to click.
 test.beforeEach(() => {
-  if (snapshot) restoreRows(snapshot);
+  if (snapshot) restoreAll(snapshot);
 });
 
 test.afterAll(() => {
   if (snapshot) {
-    restoreRows(snapshot);
+    restoreAll(snapshot);
     rmSync(PENDING_RESTORE, { force: true });
   }
 });
@@ -216,6 +285,13 @@ test('a budget edited with inputs is saved and shown as money (AC-1)', async ({ 
     /^\$3,100 – \$4,700 per quarter/,
   );
   await expect(budget.getByText('EDITED', { exact: true })).toBeVisible();
+
+  // #719: the reviewer is the tenant owner, so the edit reaches the profile.
+  const stored = profileValue('marketing_budget_range') as Record<string, unknown>;
+  expect(stored.currency).toBe('USD');
+  expect(Number(stored.min)).toBe(3100);
+  expect(Number(stored.max)).toBe(4700);
+  expect(stored.period).toBe('quarterly');
 });
 
 test('sales channels edited by adding and removing are saved as a list (AC-2)', async ({
@@ -240,6 +316,11 @@ test('sales channels edited by adding and removing are saved as a list (AC-2)', 
   await expect(value).toContainText('Wholesale');
   await expect(value).toContainText('cafés');
   await expect(value).not.toContainText('{');
+
+  // #719: the list reached the profile too.
+  const stored = profileValue('sales_channels') as { channel: string; notes?: string }[];
+  expect(stored.map((c) => c.channel).sort()).toEqual(['retail', 'wholesale']);
+  expect(stored.find((c) => c.channel === 'wholesale')?.notes).toBe('cafés');
 });
 
 test('a max below the min is refused with the reason, editor kept open (AC-5, AC-6)', async ({
@@ -259,4 +340,9 @@ test('a max below the min is refused with the reason, editor kept open (AC-5, AC
   );
   await expect(budget.getByLabel('Minimum')).toHaveValue('9000');
   await expect(budget.getByTestId('provenance-value')).toHaveText(before);
+  // #719: a refused edit leaves the profile as found.
+  expect(profileValue('marketing_budget_range')).toEqual(
+    (JSON.parse(snapshot!.company) as { fields: Record<string, unknown> }).fields
+      .marketing_budget_range,
+  );
 });
