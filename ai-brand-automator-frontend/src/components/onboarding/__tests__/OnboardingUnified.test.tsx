@@ -314,3 +314,42 @@ describe('resolveSelection (property)', () => {
     );
   });
 });
+
+// ── #718 review ─────────────────────────────────────────────────────
+
+it('back/forward to another session while recording keeps the recording session (AC-5)', async () => {
+  await renderShell();
+  fireEvent.click(row('Kalyani Roasters'));
+  fireEvent.click(await screen.findByRole('tab', { name: 'Meeting' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'start recording' }));
+  router.replace.mockClear();
+
+  // Browser back to session 6 — no click, so handleSelectSession never runs.
+  act(() => navigate('/onboarding?session=6&tab=overview'));
+
+  await waitFor(() =>
+    expect(router.replace).toHaveBeenCalledWith('/onboarding?session=7&tab=meeting', {
+      scroll: false,
+    }),
+  );
+  expect(search.get('session')).toBe('7');
+  // The recorder stayed mounted throughout.
+  expect(screen.getByRole('button', { name: 'start recording' })).toBeInTheDocument();
+  expect(screen.queryByTestId('overview-body')).toBeNull();
+});
+
+it('a link to a session newer than the loaded list opens it after one refetch', async () => {
+  const NEWER = { ...SESSIONS[1], id: 8, company_name: 'Third Wave' };
+  let calls = 0;
+  mockedGet.mockImplementation(async (path: string) => {
+    if (!path.startsWith('/onboarding/sessions/')) return respond({}, 404);
+    calls += 1;
+    const results = calls === 1 ? SESSIONS : [...SESSIONS, NEWER];
+    return respond({ count: results.length, next: null, previous: null, results });
+  });
+  search = new URLSearchParams('session=8&tab=overview');
+  await renderShell();
+
+  expect(await screen.findByTestId('overview-body')).toHaveTextContent('overview 8');
+  expect(router.replace).not.toHaveBeenCalled();
+});

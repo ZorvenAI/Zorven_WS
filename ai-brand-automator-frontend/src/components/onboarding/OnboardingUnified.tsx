@@ -32,6 +32,7 @@ import CalendarTab from '@/components/onboarding/CalendarTab';
 import DescriptionTab from '@/components/onboarding/DescriptionTab';
 import DocumentsTab from '@/components/onboarding/DocumentsTab';
 import {
+  listSessions,
   wizardDeepLink,
   type OnboardingSessionSummary,
 } from '@/lib/onboarding-sessions';
@@ -92,10 +93,19 @@ export default function OnboardingUnified() {
   // selected the session it pushes, so this only acts on back/forward and
   // links: it opens the named session from the list rather than clearing the
   // pane (#716).
+  //
+  // While a meeting records, the URL may not leave its session: a click is
+  // refused in handleSelectSession, and back/forward (which bypass it) leave
+  // the selection alone here and are undone by the effect below. Switching
+  // would unmount the recorder and lose the audio.
+  const recordingElsewhere =
+    meetingRecordingActive && !!meetingSessionId && sessionParam !== meetingSessionId;
   const [prevSessionParam, setPrevSessionParam] = useState(sessionParam);
   if (sessionParam !== prevSessionParam) {
     setPrevSessionParam(sessionParam);
-    if (!sessionParam) {
+    if (recordingElsewhere) {
+      // keep the recording session open
+    } else if (!sessionParam) {
       setSelectedSession(null);
       setMeetingSessionId(null);
     } else if (selectedSession?.id !== sessionParam) {
@@ -152,13 +162,42 @@ export default function OnboardingUnified() {
     [selectedSession, sessionParam, updateUrl, meetingRecordingActive],
   );
 
-  // A link to a session that isn't in the list falls back to the calendar,
-  // replacing the URL so a refresh doesn't repeat the miss (#716).
-  const missingSession =
-    !selectedSession && resolveSelection(sessions, sessionParam).missing;
   useEffect(() => {
-    if (missingSession) updateUrl(null, 'calendar', { replace: true });
-  }, [missingSession, updateUrl]);
+    if (recordingElsewhere && meetingSessionId) {
+      updateUrl(meetingSessionId, 'meeting', { replace: true });
+    }
+  }, [recordingElsewhere, meetingSessionId, updateUrl]);
+
+  // A link to a session that isn't in the list: the list may simply predate
+  // the session, so fetch it once more. Still absent (deleted, another
+  // workspace) → the calendar, replacing the URL so a refresh doesn't repeat
+  // the miss (#716).
+  const missingSession =
+    !selectedSession &&
+    !recordingElsewhere &&
+    resolveSelection(sessions, sessionParam).missing;
+  useEffect(() => {
+    if (!missingSession || !sessionParam) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const fresh = await listSessions();
+        if (cancelled) return;
+        const { session } = resolveSelection(fresh, sessionParam);
+        if (session) {
+          setSessions(fresh);
+          setSelectedSession(session);
+          return;
+        }
+      } catch {
+        /* treat as absent */
+      }
+      if (!cancelled) updateUrl(null, 'calendar', { replace: true });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [missingSession, sessionParam, updateUrl]);
 
   // Fix #7: "prepare in chat" should open the chat subtab, not just calendar.
   const handleSwitchToChat = useCallback(() => {
