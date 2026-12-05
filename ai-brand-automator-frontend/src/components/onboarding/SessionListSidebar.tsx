@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ClipboardList,
   Loader2,
@@ -71,6 +71,9 @@ interface SessionListSidebarProps {
   onSwitchToChat: () => void;
   collapsed: boolean;
   onToggleCollapse: () => void;
+  /** Called with the list after each successful load, so the page can open
+   * a session named in the URL (#716). */
+  onSessionsLoaded?: (sessions: OnboardingSessionSummary[]) => void;
 }
 
 export default function SessionListSidebar({
@@ -79,6 +82,7 @@ export default function SessionListSidebar({
   onSwitchToChat,
   collapsed,
   onToggleCollapse,
+  onSessionsLoaded,
 }: SessionListSidebarProps) {
   const { canEdit: canEditRole } = useTenantRole();
   const [hasMounted, setHasMounted] = useState(false);
@@ -88,10 +92,19 @@ export default function SessionListSidebar({
   const [sessions, setSessions] = useState<OnboardingSessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
 
+  // Latest callback in a ref: `load` stays stable, so a parent re-render
+  // never refetches the list.
+  const onLoadedRef = useRef(onSessionsLoaded);
+  useEffect(() => {
+    onLoadedRef.current = onSessionsLoaded;
+  }, [onSessionsLoaded]);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      setSessions(await listSessions());
+      const list = await listSessions();
+      setSessions(list);
+      onLoadedRef.current?.(list);
     } catch (error) {
       setSessions([]);
       console.error('Failed to load onboarding sessions:', error);

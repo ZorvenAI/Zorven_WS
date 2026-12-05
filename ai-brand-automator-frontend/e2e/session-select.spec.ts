@@ -95,11 +95,49 @@ test('one click opens the session and it stays open', async ({ page }) => {
   await expect(page.getByText('Select a session to get started')).toHaveCount(0);
 });
 
-test('a ?session= link highlights the session row', async ({ page }) => {
+test('a ?session= link highlights the row and opens the session (#716 AC-1)', async ({
+  page,
+}) => {
   await signIn(page);
   await page.goto(`/onboarding?session=${SESSION_ID}&tab=overview`);
 
   await expect(sessionRow(page)).toHaveClass(/bg-brand-electric\/10/, {
     timeout: 60_000,
   });
+  await expect(page.getByRole('tab', { name: 'Overview' })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
+  await expect(page.getByText('Select a session to get started')).toHaveCount(0);
+});
+
+test('back and forward reopen the session (#716 AC-4)', async ({ page }) => {
+  await signIn(page);
+  await page.goto(`/onboarding?session=${SESSION_ID}&tab=overview`);
+  const overview = page.getByRole('tab', { name: 'Overview' });
+  await expect(overview).toBeVisible({ timeout: 60_000 });
+
+  // "New Session" leaves the session for the calendar, in-app (a router push).
+  await page.getByRole('button', { name: 'New Session' }).click();
+  await page.waitForURL(/tab=calendar-chat/);
+  await expect(overview).toHaveCount(0);
+
+  await page.goBack();
+  await page.waitForURL(new RegExp(`[?&]session=${SESSION_ID}\\b`));
+  await expect(overview).toBeVisible();
+  await expect(sessionRow(page)).toHaveClass(/bg-brand-electric\/10/);
+
+  await page.goForward();
+  await page.waitForURL(/tab=calendar-chat/);
+  await expect(overview).toHaveCount(0);
+});
+
+test('a link to an unknown session falls back to the calendar (#716 AC-3)', async ({
+  page,
+}) => {
+  await signIn(page);
+  await page.goto('/onboarding?session=99999999&tab=overview');
+
+  await page.waitForURL(/\/onboarding\?tab=calendar$/, { timeout: 60_000 });
+  await expect(page.getByRole('tab', { name: 'Overview' })).toHaveCount(0);
 });
