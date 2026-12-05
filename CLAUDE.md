@@ -47,7 +47,7 @@ scripts/                         # One-off tooling (skill YAML validation, e2e s
 spike-stt-v2/, spike-ws-gateway/ # Throwaway OIA spikes — not deployed, not in CI
 ```
 
-Each microservice has its own `CLAUDE.md` — read it before modifying that service.
+Each microservice has its own `CLAUDE.md` — read it before modifying that service. The instruction file closest to the code you're editing wins. `.github/copilot-instructions.md` is unmaintained and out of date (e.g. it still says Gemini 2.0 and 22 services) — don't trust it.
 
 ## Build, Run, and Test Commands
 
@@ -183,6 +183,8 @@ When `ORCHESTRATION_KAFKA_ENABLED=false` (default), dispatch is HTTP. When `true
 - **Chat (auto-detect)**: No manifest. `PipelineComposer` uses Gemini function-calling to dynamically compose a pipeline from the node catalog.
 - **Pipeline UI (manifest-driven)**: Fixed DAG from `PipelineManifest` (`seed_manifests.py`).
 
+**LangGraph is not used at runtime.** `app/factory/graph_builder.py` still builds a `StateGraph`, but `JobExecutor` bypasses `ainvoke`/`astream` and walks the nodes itself. Don't debug pipeline behaviour through LangGraph.
+
 **Per-node progress**: `JobExecutor` executes nodes sequentially via for-loop, sending `running`/`done` progress callbacks per node. Django's `result_handler.py` updates DB and Redis cache. Frontend polls `/quick-status` every 3s via `usePollingJob`.
 
 **Cancel mechanism**: Sets `cancel:{job_id}` key in Redis (1-hour TTL). Executor checks before each node.
@@ -308,6 +310,12 @@ class MyViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         serializer.save(tenant=getattr(self.request, 'tenant', None))  # Attach tenant on create
 ```
+
+For per-action permissions, use `RoleBasedPermissionMixin` (`tenants/permissions.py`) with a `role_permissions` dict that maps actions to `IsTenantViewer` / `IsTenantEditor` / `IsTenantAdmin`.
+
+### Onboarding Wizard
+
+Each wizard step saves with `apiClient.patch('/companies/{id}/')`, never PUT, so it doesn't wipe fields set by other steps. The company id passes between steps through `localStorage`. When the wizard finishes, `generate_onboarding_pdf` builds a PDF with `fpdf2` and Helvetica, which only handles Latin-1. Pass text through `_sanitize()` (`onboarding/views.py`) before writing it. The PDF then goes into the RAG pipeline.
 
 ### Orchestration Callbacks — Atomic Updates
 
@@ -450,6 +458,7 @@ Requires `databases 27` in redis.conf. **GCP Memorystore** is capped at 16 datab
 - `LICENSE`, `docs/LICENSE.md`, `credentials/`, `db.sqlite3` — proprietary, all rights reserved
 - `.github/workflows/ci-cd.yml` — CI pipeline (coordinate with team)
 - `deployment/config/kong/` — Kong gateway config
+- `vendor/` — Odoo CE submodule
 - Existing migration files — never edit, always create new ones
 
 ## Modify With Caution
