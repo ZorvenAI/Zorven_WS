@@ -2,6 +2,8 @@
 
 import { useState } from 'react';
 import { Check, FileText, Image, Loader2, Sparkles, X } from 'lucide-react';
+
+import ProvenanceValue from '@/components/onboarding/ProvenanceValue';
 import type {
   FieldProvenanceRow,
   FieldClassification,
@@ -121,9 +123,7 @@ export default function ProvenanceCard({
         )}
       </div>
 
-      <p className="mb-3 whitespace-pre-wrap text-sm text-brand-silver">
-        {displayValue(row.extracted_value)}
-      </p>
+      <ProvenanceValue field={row.field_name} value={row.extracted_value} />
 
       {editing && (
         <div className="mb-3 space-y-2">

@@ -17,7 +17,13 @@ import { defineConfig, devices } from '@playwright/test';
  */
 export default defineConfig({
   testDir: './e2e',
-  testMatch: ['**/meeting-view.spec.ts', '**/recorder.spec.ts', '**/resumable-upload.spec.ts'],
+  testMatch: [
+    '**/meeting-view.spec.ts',
+    '**/recorder.spec.ts',
+    '**/resumable-upload.spec.ts',
+    // Needs the local docker backend and a real session; CI has neither.
+    ...(process.env.E2E_LIVE_STACK ? ['**/review-display.spec.ts'] : []),
+  ],
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 1 : 0,
