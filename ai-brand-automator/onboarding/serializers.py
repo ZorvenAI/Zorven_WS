@@ -242,6 +242,45 @@ class OnboardingFieldShapesMixin:
         return value
 
 
+def validate_company_field(field_name: str, value):
+    """Check *value* against a Company field's shape, as the profile does.
+
+    Used by the OIA review edit endpoint (#712), so a reviewer's value is held
+    to the same rules a PATCH to /companies/ is: JSON fields go through
+    ``OnboardingFieldShapesMixin``, text fields must be strings. A field this
+    model doesn't have, or doesn't validate, passes unchecked.
+
+    Raises ``serializers.ValidationError``; returns *value* unchanged otherwise.
+    """
+    from django.core.exceptions import FieldDoesNotExist
+    from django.db import models as dj_models
+
+    try:
+        field = Company._meta.get_field(field_name)
+    except FieldDoesNotExist:
+        return value
+
+    if isinstance(field, dj_models.JSONField):
+        validator = getattr(OnboardingFieldShapesMixin, f"validate_{field_name}", None)
+        if validator is None:
+            return value
+        return validator(OnboardingFieldShapesMixin(), value)
+
+    if isinstance(field, (dj_models.CharField, dj_models.TextField)):
+        if not isinstance(value, str):
+            raise serializers.ValidationError(f"{field_name} must be text.")
+        # The model field's own rules — max_length, EmailField and URLField
+        # validators, blank — which is what the profile's ModelSerializer
+        # enforces too.
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        try:
+            field.clean(value, None)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(list(exc.messages))
+    return value
+
+
 class CompanySerializer(OnboardingFieldShapesMixin, serializers.ModelSerializer):
     """Serializer for Company model"""
 

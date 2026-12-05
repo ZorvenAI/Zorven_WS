@@ -8,12 +8,22 @@ import { AllFilesModal } from '@/components/ui/AllFilesModal';
 import { useWizardProvenance } from '@/hooks/useWizardProvenance';
 import ProvenanceBadge from '@/components/onboarding/ProvenanceBadge';
 import { SALES_CHANNEL_OPTIONS } from '@/lib/provenance-format';
+import {
+  CURRENCY_OPTIONS,
+  PERIOD_OPTIONS,
+  emptyBudget,
+  parseBudget,
+  parseSalesChannels,
+  optionsWith,
+  periodLabel,
+  serializeBudget,
+  serializeSalesChannels,
+  type BudgetRange,
+  type SalesChannel,
+} from '@/lib/structured-fields';
 
 const POLLING_INTERVAL = 5000;
 const LIMIT_OPTIONS = [3, 6, 9] as const;
-
-const CURRENCY_OPTIONS = ['INR', 'USD', 'EUR', 'GBP', 'AUD', 'CAD'] as const;
-const PERIOD_OPTIONS = ['monthly', 'quarterly', 'annually'] as const;
 
 interface UploadedFile {
   id: string;
@@ -54,11 +64,6 @@ interface ProductService {
   price_range: string;
 }
 
-interface SalesChannel {
-  channel: string;
-  notes: string;
-}
-
 interface DigitalPresence {
   website: string;
   instagram: string;
@@ -68,19 +73,11 @@ interface DigitalPresence {
   youtube: string;
 }
 
-interface BudgetRange {
-  currency: string;
-  min: string;
-  max: string;
-  period: string;
-}
-
 const emptyCompetitor = (): Competitor => ({ name: '', url: '', notes: '' });
 const emptyProduct = (): ProductService => ({ name: '', description: '', price_range: '' });
 const emptyPresence = (): DigitalPresence => ({
   website: '', instagram: '', facebook: '', linkedin: '', twitter: '', youtube: '',
 });
-const emptyBudget = (): BudgetRange => ({ currency: 'INR', min: '', max: '', period: 'monthly' });
 
 function parseCompetitors(val: unknown): Competitor[] {
   if (!Array.isArray(val) || val.length === 0) return [emptyCompetitor()];
@@ -100,14 +97,6 @@ function parseProducts(val: unknown): ProductService[] {
   }));
 }
 
-function parseSalesChannels(val: unknown): SalesChannel[] {
-  if (!Array.isArray(val)) return [];
-  return val.map((s: Record<string, unknown>) => ({
-    channel: String(s.channel || ''),
-    notes: String(s.notes || ''),
-  }));
-}
-
 function parsePresence(val: unknown): DigitalPresence {
   if (!val || typeof val !== 'object') return emptyPresence();
   const v = val as Record<string, unknown>;
@@ -118,17 +107,6 @@ function parsePresence(val: unknown): DigitalPresence {
     linkedin: String(v.linkedin || ''),
     twitter: String(v.twitter || ''),
     youtube: String(v.youtube || ''),
-  };
-}
-
-function parseBudget(val: unknown): BudgetRange {
-  if (!val || typeof val !== 'object') return emptyBudget();
-  const v = val as Record<string, unknown>;
-  return {
-    currency: String(v.currency || 'INR'),
-    min: v.min != null ? String(v.min) : '',
-    max: v.max != null ? String(v.max) : '',
-    period: String(v.period || 'monthly'),
   };
 }
 
@@ -154,15 +132,6 @@ function serializeProducts(items: ProductService[]): Array<Record<string, string
   });
 }
 
-function serializeSalesChannels(items: SalesChannel[]): Array<Record<string, string>> | null {
-  if (items.length === 0) return null;
-  return items.map((s) => {
-    const obj: Record<string, string> = { channel: s.channel };
-    if (s.notes.trim()) obj.notes = s.notes.trim();
-    return obj;
-  });
-}
-
 function serializePresence(p: DigitalPresence): Record<string, string> | null {
   const obj: Record<string, string> = {};
   if (p.website.trim()) obj.website = p.website.trim();
@@ -172,15 +141,6 @@ function serializePresence(p: DigitalPresence): Record<string, string> | null {
   if (p.twitter.trim()) obj.twitter = p.twitter.trim();
   if (p.youtube.trim()) obj.youtube = p.youtube.trim();
   return Object.keys(obj).length > 0 ? obj : null;
-}
-
-function serializeBudget(b: BudgetRange): Record<string, unknown> | null {
-  const min = b.min.trim() ? Number(b.min) : null;
-  if (min == null || isNaN(min)) return null;
-  const obj: Record<string, unknown> = { currency: b.currency, min, period: b.period };
-  const max = b.max.trim() ? Number(b.max) : null;
-  if (max != null && !isNaN(max)) obj.max = max;
-  return obj;
 }
 
 export function AssetUploadForm() {
@@ -753,7 +713,7 @@ export function AssetUploadForm() {
               onChange={(e) => setBudgetRange({ ...budgetRange, currency: e.target.value })}
               className="select-dark"
             >
-              {CURRENCY_OPTIONS.map((c) => (
+              {optionsWith(CURRENCY_OPTIONS, budgetRange.currency).map((c) => (
                 <option key={c} value={c}>{c}</option>
               ))}
             </select>
@@ -778,8 +738,8 @@ export function AssetUploadForm() {
               onChange={(e) => setBudgetRange({ ...budgetRange, period: e.target.value })}
               className="select-dark"
             >
-              {PERIOD_OPTIONS.map((p) => (
-                <option key={p} value={p}>{p.charAt(0).toUpperCase() + p.slice(1)}</option>
+              {optionsWith(PERIOD_OPTIONS, budgetRange.period).map((p) => (
+                <option key={p} value={p}>{periodLabel(p)}</option>
               ))}
             </select>
           </div>

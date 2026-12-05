@@ -3,9 +3,12 @@
  * text was not said in the meeting.
  */
 
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
-import ProvenanceCard from '@/components/onboarding/ProvenanceCard';
+import ProvenanceCard, {
+  editErrorMessage,
+  editorKind,
+} from '@/components/onboarding/ProvenanceCard';
 
 // jest.setup.js stands react-markdown in for every suite; this one checks
 // what the reviewer actually sees, so it needs the real renderer.
@@ -144,5 +147,332 @@ describe('ProvenanceCard value display', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
     expect(screen.getByRole('textbox')).toHaveValue(GENERATED_VALUES);
+  });
+});
+
+// ── #712 · structured fields are edited and saved in their own shape ──
+
+const BUDGET = { currency: 'USD', min: 2000, max: 5000, period: 'monthly' };
+const CHANNELS = [{ channel: 'online_store', notes: 'Shopify' }];
+
+describe('ProvenanceCard structured edit (#712)', () => {
+  it('edits a budget with inputs and saves an object (AC-1)', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(
+      <ProvenanceCard
+        row={row({ field_name: 'marketing_budget_range', extracted_value: BUDGET })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByLabelText('Minimum')).toHaveValue(2000);
+    fireEvent.change(screen.getByLabelText('Maximum'), { target: { value: '8000' } });
+    fireEvent.change(screen.getByLabelText('Period'), { target: { value: 'quarterly' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(onEdit.mock.calls[0][1]).toEqual({
+      currency: 'USD',
+      min: 2000,
+      max: 8000,
+      period: 'quarterly',
+    });
+  });
+
+  it('refuses a budget with no minimum without sending', () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(
+      <ProvenanceCard
+        row={row({ field_name: 'marketing_budget_range', extracted_value: BUDGET })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.change(screen.getByLabelText('Minimum'), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(onEdit).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent('Enter a minimum amount.');
+  });
+
+  it('edits sales channels by adding and removing, and saves a list (AC-2)', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(
+      <ProvenanceCard
+        row={row({ field_name: 'sales_channels', extracted_value: CHANNELS })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Online Store' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Wholesale' }));
+    fireEvent.change(screen.getByLabelText('Notes for Wholesale'), {
+      target: { value: 'cafés' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(onEdit.mock.calls[0][1]).toEqual([{ channel: 'wholesale', notes: 'cafés' }]);
+  });
+
+  it('saves no channels as an empty list, not null', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(
+      <ProvenanceCard
+        row={row({ field_name: 'sales_channels', extracted_value: CHANNELS })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Online Store' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(onEdit.mock.calls[0][1]).toEqual([]);
+  });
+
+  it('parses json for other structured fields and refuses invalid json (AC-3)', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(
+      <ProvenanceCard
+        row={row({ field_name: 'competitors', extracted_value: [{ name: 'Blue Tokai' }] })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const box = screen.getByRole('textbox');
+    fireEvent.change(box, { target: { value: '[{"name": "Blue Tokai"' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(onEdit).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent('Not valid JSON');
+
+    fireEvent.change(box, { target: { value: '[{"name": "Third Wave"}]' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(onEdit.mock.calls[0][1]).toEqual([{ name: 'Third Wave' }]);
+  });
+
+  it('still sends text fields as text (AC-4)', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(<ProvenanceCard row={row()} onEdit={onEdit} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'A new vision' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onEdit).toHaveBeenCalledWith(expect.anything(), 'A new vision'));
+  });
+
+  it('keeps the editor open with the server reason when refused (AC-6)', async () => {
+    const onEdit = jest.fn(async () => {
+      throw new Error(
+        'API 400: {"final_value":{"max":["max must be greater than or equal to min."]}}',
+      );
+    });
+    render(
+      <ProvenanceCard
+        row={row({ field_name: 'marketing_budget_range', extracted_value: BUDGET })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'max must be greater than or equal to min.',
+    );
+    expect(screen.getByLabelText('Minimum')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+  });
+
+  it('shows and edits the reviewed value once there is one', () => {
+    render(
+      <ProvenanceCard
+        row={row({
+          field_name: 'marketing_budget_range',
+          extracted_value: BUDGET,
+          final_value: { ...BUDGET, min: 7000, max: 9000 },
+          status: 'EDITED',
+        })}
+        onEdit={async () => {}}
+      />,
+    );
+
+    expect(screen.getByTestId('provenance-value')).toHaveTextContent('$7,000');
+  });
+});
+
+describe('ProvenanceCard values outside the known options (#712 review)', () => {
+  it('maps "annually" to annual so a budget edit can be saved', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(
+      <ProvenanceCard
+        row={row({
+          field_name: 'marketing_budget_range',
+          extracted_value: { currency: 'USD', min: 2000, period: 'annually' },
+        })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByLabelText('Period')).toHaveValue('annual');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(onEdit.mock.calls[0][1]).toMatchObject({ period: 'annual' });
+  });
+
+  it('shows an unsupported period instead of masking it as Monthly', () => {
+    render(
+      <ProvenanceCard
+        row={row({
+          field_name: 'marketing_budget_range',
+          extracted_value: { currency: 'USD', min: 2000, period: 'weekly' },
+        })}
+        onEdit={async () => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const period = screen.getByLabelText('Period');
+    expect(period).toHaveValue('weekly');
+    expect(within(period).getByRole('option', { name: /weekly \(choose another\)/ })).toBeInTheDocument();
+  });
+
+  it('lists an unknown channel so it can be removed before saving', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(
+      <ProvenanceCard
+        row={row({
+          field_name: 'sales_channels',
+          extracted_value: [{ channel: 'b2b' }, { channel: 'retail' }],
+        })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByText('b2b')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove b2b' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(onEdit.mock.calls[0][1]).toEqual([{ channel: 'retail' }]);
+  });
+});
+
+describe('ProvenanceCard #717 review', () => {
+  it('keeps budget keys the editor does not show', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(
+      <ProvenanceCard
+        row={row({
+          field_name: 'marketing_budget_range',
+          extracted_value: { currency: 'INR', min: 50000, period: 'monthly', note: 'flexible' },
+        })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.change(screen.getByLabelText('Period'), { target: { value: 'quarterly' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(onEdit.mock.calls[0][1]).toEqual({
+      currency: 'INR',
+      min: 50000,
+      period: 'quarterly',
+      note: 'flexible',
+    });
+  });
+
+  it('keeps channel keys the editor does not show', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(
+      <ProvenanceCard
+        row={row({
+          field_name: 'sales_channels',
+          extracted_value: [{ channel: 'retail', share: 0.4 }],
+        })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(onEdit.mock.calls[0][1]).toEqual([{ channel: 'retail', share: 0.4 }]);
+  });
+
+  it('opens a json field stored as plain text with an empty list and a hint', () => {
+    render(
+      <ProvenanceCard
+        row={row({ field_name: 'audience_languages', extracted_value: 'English, Hindi' })}
+        onEdit={async () => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByRole('textbox')).toHaveValue('[]');
+    expect(screen.getByRole('alert')).toHaveTextContent('saved as plain text');
+  });
+
+  it('opens digital presence stored as text with an empty object', () => {
+    render(
+      <ProvenanceCard
+        row={row({ field_name: 'digital_presence', extracted_value: 'acme.com' })}
+        onEdit={async () => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByRole('textbox')).toHaveValue('{}');
+  });
+});
+
+describe('editErrorMessage', () => {
+  it('tells a server error apart from no connection', () => {
+    expect(editErrorMessage(new Error('API 500: <html>oops</html>'))).toMatch(
+      /^The server hit an error saving this value/,
+    );
+    expect(editErrorMessage(new Error('API 502: Bad Gateway'))).toMatch(
+      /^The server hit an error/,
+    );
+    expect(editErrorMessage(new TypeError('Failed to fetch'))).toBe(
+      'Could not reach the server. Your changes are still here; try Save again.',
+    );
+  });
+
+  it('uses a plain sentence for a 4xx without a json reason', () => {
+    expect(editErrorMessage(new Error('API 400: bad'))).toBe(
+      'Could not save this value. Please check it and try again.',
+    );
+  });
+
+  it('flattens nested field errors', () => {
+    expect(
+      editErrorMessage(new Error('API 400: {"final_value":["sales_channels must be a list."]}')),
+    ).toBe('sales_channels must be a list.');
+  });
+});
+
+describe('editorKind', () => {
+  it.each([
+    ['marketing_budget_range', 'budget'],
+    ['sales_channels', 'channels'],
+    ['competitors', 'json'],
+    ['audience_languages', 'json'],
+    ['mission_statement', 'text'],
+  ])('%s → %s', (field, kind) => {
+    expect(editorKind(field)).toBe(kind);
   });
 });

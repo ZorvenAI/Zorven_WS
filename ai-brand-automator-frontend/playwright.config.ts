@@ -23,7 +23,11 @@ export default defineConfig({
     '**/resumable-upload.spec.ts',
     // Need the local docker backend and a real session; CI has neither.
     ...(process.env.E2E_LIVE_STACK
-      ? ['**/review-display.spec.ts', '**/session-select.spec.ts']
+      ? [
+          '**/review-display.spec.ts',
+          '**/session-select.spec.ts',
+          '**/structured-field-edit.spec.ts',
+        ]
       : []),
   ],
   fullyParallel: true,
