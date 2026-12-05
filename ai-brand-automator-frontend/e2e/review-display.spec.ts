@@ -30,8 +30,6 @@ interface Auth {
   refresh: string;
   /** The session's workspace; the app sends it as X-Tenant-ID. */
   tenant: string;
-  /** How the session is labelled in the sidebar. */
-  company: string;
 }
 
 function mintTokens(): Auth {
@@ -42,7 +40,7 @@ function mintTokens(): Auth {
     `s = OnboardingSession.objects.get(pk=${SESSION_ID})`,
     't = TenantAwareRefreshToken.for_user(s.created_by)',
     't["active_tenant_id"] = s.tenant_id',
-    'print("E2E_TOKENS=" + json.dumps({"access": str(t.access_token), "refresh": str(t), "tenant": str(s.tenant_id), "company": s.company.name}))',
+    'print("E2E_TOKENS=" + json.dumps({"access": str(t.access_token), "refresh": str(t), "tenant": str(s.tenant_id)}))',
   ].join('\n');
   const out = execFileSync(
     'docker',
@@ -69,28 +67,12 @@ async function openReview(page: Page) {
     // As the workspace picker does: the session lives in this tenant.
     localStorage.setItem('active_tenant_id', a.tenant);
   }, auth);
-  // A ?session= link only highlights the sidebar row (the detail pane opens
-  // on a click), so pick the session the way a reviewer does.
-  await page.goto('/onboarding');
-  // The row's name is "<company> <date> <status>"; the header's workspace
-  // switcher is also named after the company, so anchor on the date.
-  const row = page.getByRole('button', {
-    name: new RegExp(`^${auth.company} \\d+/\\d+/\\d{4}`),
-  });
+  // A ?session= link opens the session on the named tab (#716).
+  await page.goto(`/onboarding?session=${SESSION_ID}&tab=review`);
   const reviewTab = page.getByRole('tab', { name: 'Review' });
-  // Known app bug, not this story's: the first click selects the session and
-  // the URL sync then clears it (OnboardingUnified compares a numeric id
-  // with the "6" from the URL using !==). A second click sticks. Click until
-  // the session's tabs appear.
-  await row.click();
-  await page.waitForURL(/[?&]session=/);
-  // Let the URL sync run (it is what clears the first selection) before
-  // deciding whether a second click is needed.
-  await page.waitForTimeout(1_000);
-  if (!(await reviewTab.isVisible())) await row.click();
-  await expect(reviewTab).toBeVisible();
-  await reviewTab.click();
-  await expect(reviewTab).toHaveAttribute('aria-selected', 'true');
+  await expect(reviewTab).toHaveAttribute('aria-selected', 'true', {
+    timeout: 60_000,
+  });
   await expect(page.getByTestId('summary-bar')).toBeVisible({ timeout: 60_000 });
   // Secondary fields are folded away by default; open every section.
   const toggles = page.getByRole('button', { name: /Auto-filled fields/ });

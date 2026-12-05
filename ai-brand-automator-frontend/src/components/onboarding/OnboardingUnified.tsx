@@ -10,7 +10,7 @@
  * from the header.
  */
 
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
@@ -48,6 +48,22 @@ function isValidTab(value: string | null): value is DetailTab {
   return value === 'overview' || value === 'meeting' || value === 'review' || value === 'description' || value === 'documents' || value === 'calendar';
 }
 
+/**
+ * The session a `?session=` param names, looked up in the sidebar's list (#716).
+ *
+ * - no param, or the list not loaded yet → nothing, and not missing (wait);
+ * - found → that session;
+ * - loaded but absent (deleted, other workspace) → nothing, and `missing`.
+ */
+export function resolveSelection(
+  sessions: OnboardingSessionSummary[] | null,
+  sessionParam: string | null,
+): { session: OnboardingSessionSummary | null; missing: boolean } {
+  if (!sessionParam || sessions === null) return { session: null, missing: false };
+  const session = sessions.find((s) => s.id === sessionParam) ?? null;
+  return { session, missing: session === null };
+}
+
 export default function OnboardingUnified() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -63,25 +79,41 @@ export default function OnboardingUnified() {
 
   const [selectedSession, setSelectedSession] =
     useState<OnboardingSessionSummary | null>(null);
+  // The sidebar's list; null until its first load (#716).
+  const [sessions, setSessions] = useState<OnboardingSessionSummary[] | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   // Track whether a meeting recording is in progress to prevent unmount.
   const [meetingRecordingActive, setMeetingRecordingActive] = useState(false);
   const [meetingSessionId, setMeetingSessionId] = useState<string | null>(null);
 
-  // Reset selection when the URL session param changes (render-time adjustment
-  // avoids the react-hooks/set-state-in-effect rule).
+  // Follow the URL when the session param changes (render-time adjustment
+  // avoids the react-hooks/set-state-in-effect rule). A click has already
+  // selected the session it pushes, so this only acts on back/forward and
+  // links: it opens the named session from the list rather than clearing the
+  // pane (#716).
   const [prevSessionParam, setPrevSessionParam] = useState(sessionParam);
   if (sessionParam !== prevSessionParam) {
     setPrevSessionParam(sessionParam);
     if (!sessionParam) {
       setSelectedSession(null);
       setMeetingSessionId(null);
-    } else if (selectedSession && selectedSession.id !== sessionParam) {
-      setSelectedSession(null);
+    } else if (selectedSession?.id !== sessionParam) {
+      setSelectedSession(resolveSelection(sessions, sessionParam).session);
       setMeetingSessionId(null);
     }
   }
+
+  // A page load with `?session=` opens it once the list arrives. A session
+  // picked before then (a click) is kept.
+  const handleSessionsLoaded = useCallback(
+    (list: OnboardingSessionSummary[]) => {
+      setSessions(list);
+      const { session } = resolveSelection(list, sessionParam);
+      if (session) setSelectedSession((prev) => prev ?? session);
+    },
+    [sessionParam],
+  );
 
   const updateUrl = useCallback(
     (sessionId: string | null, tab: DetailTab | 'calendar-chat', { replace = false }: { replace?: boolean } = {}) => {
@@ -119,6 +151,14 @@ export default function OnboardingUnified() {
     },
     [selectedSession, sessionParam, updateUrl, meetingRecordingActive],
   );
+
+  // A link to a session that isn't in the list falls back to the calendar,
+  // replacing the URL so a refresh doesn't repeat the miss (#716).
+  const missingSession =
+    !selectedSession && resolveSelection(sessions, sessionParam).missing;
+  useEffect(() => {
+    if (missingSession) updateUrl(null, 'calendar', { replace: true });
+  }, [missingSession, updateUrl]);
 
   // Fix #7: "prepare in chat" should open the chat subtab, not just calendar.
   const handleSwitchToChat = useCallback(() => {
@@ -191,6 +231,7 @@ export default function OnboardingUnified() {
           onSwitchToChat={handleSwitchToChat}
           collapsed={sidebarCollapsed}
           onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+          onSessionsLoaded={handleSessionsLoaded}
         />
 
         {/* Detail panel */}

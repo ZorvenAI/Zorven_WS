@@ -16,7 +16,9 @@ import React, { useSyncExternalStore } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import { apiClient } from '@/lib/api';
-import OnboardingUnified from '@/components/onboarding/OnboardingUnified';
+import fc from 'fast-check';
+
+import OnboardingUnified, { resolveSelection } from '@/components/onboarding/OnboardingUnified';
 
 jest.mock('@/lib/api', () => ({
   apiClient: { get: jest.fn(), post: jest.fn(), patch: jest.fn() },
@@ -74,7 +76,9 @@ jest.mock('@/components/onboarding/MeetingTab', () => ({
 }));
 jest.mock('@/components/onboarding/KeyFindingsReview', () => ({
   __esModule: true,
-  default: () => <div>review</div>,
+  default: ({ sessionId }: { sessionId: string }) => (
+    <div data-testid="review-body">review {sessionId}</div>
+  ),
 }));
 jest.mock('@/components/onboarding/DescriptionTab', () => ({
   __esModule: true,
@@ -195,4 +199,118 @@ it('while recording, another session cannot be picked but the same one can (AC-4
   });
   expect(router.push).toHaveBeenCalledTimes(1);
   expect(search.get('session')).toBe('7');
+});
+
+// ── #716 · a ?session= link opens the session ──────────────────────
+
+it('a deep link opens the session once the list loads (AC-1)', async () => {
+  search = new URLSearchParams('session=6&tab=overview');
+  await renderShell();
+
+  expect(await screen.findByTestId('overview-body')).toHaveTextContent('overview 6');
+  expect(screen.getByRole('tab', { name: 'Overview' })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
+  expect(screen.queryByText('Select a session to get started')).toBeNull();
+  expect(router.push).not.toHaveBeenCalled();
+});
+
+it('a deep link with tab=review opens on Review (AC-1)', async () => {
+  search = new URLSearchParams('session=6&tab=review');
+  await renderShell();
+
+  expect(await screen.findByTestId('review-body')).toHaveTextContent('review 6');
+});
+
+it('a deep link without a tab opens on Overview (AC-2)', async () => {
+  search = new URLSearchParams('session=7');
+  await renderShell();
+
+  expect(await screen.findByTestId('overview-body')).toHaveTextContent('overview 7');
+});
+
+it('an unknown session id falls back to the calendar and replaces the url (AC-3)', async () => {
+  search = new URLSearchParams('session=999&tab=overview');
+  await renderShell();
+
+  await waitFor(() =>
+    expect(router.replace).toHaveBeenCalledWith('/onboarding?tab=calendar', {
+      scroll: false,
+    }),
+  );
+  expect(router.replace).toHaveBeenCalledTimes(1);
+  expect(router.push).not.toHaveBeenCalled();
+  expect(screen.queryByTestId('overview-body')).toBeNull();
+});
+
+it('back and forward switch the open session (AC-4)', async () => {
+  await renderShell();
+  fireEvent.click(row('Pomodoro'));
+  expect(await screen.findByTestId('overview-body')).toHaveTextContent('overview 6');
+  fireEvent.click(row('Kalyani Roasters'));
+  await waitFor(() =>
+    expect(screen.getByTestId('overview-body')).toHaveTextContent('overview 7'),
+  );
+
+  // Browser back: the URL changes with no click.
+  act(() => navigate('/onboarding?session=6&tab=overview'));
+  await waitFor(() =>
+    expect(screen.getByTestId('overview-body')).toHaveTextContent('overview 6'),
+  );
+  expect(row('Pomodoro').className).toContain('bg-brand-electric/10');
+
+  // Forward again.
+  act(() => navigate('/onboarding?session=7&tab=overview'));
+  await waitFor(() =>
+    expect(screen.getByTestId('overview-body')).toHaveTextContent('overview 7'),
+  );
+});
+
+it('after a link opens a session, a click on another still sticks (R1)', async () => {
+  search = new URLSearchParams('session=6&tab=overview');
+  await renderShell();
+  expect(await screen.findByTestId('overview-body')).toHaveTextContent('overview 6');
+
+  fireEvent.click(row('Kalyani Roasters'));
+
+  await waitFor(() =>
+    expect(screen.getByTestId('overview-body')).toHaveTextContent('overview 7'),
+  );
+  expect(search.get('session')).toBe('7');
+  expect(row('Kalyani Roasters').className).toContain('bg-brand-electric/10');
+});
+
+describe('resolveSelection (property)', () => {
+  const ids = fc.uniqueArray(fc.integer({ min: 1, max: 10_000 }).map(String), {
+    maxLength: 20,
+  });
+  const asSessions = (list: string[]) =>
+    list.map((id) => ({ ...SESSIONS[0], id })) as never;
+
+  it('finds the session whose id is the param, and only reports missing when it is absent', () => {
+    fc.assert(
+      fc.property(ids, fc.option(fc.integer({ min: 1, max: 10_000 }).map(String)), (list, param) => {
+        const result = resolveSelection(asSessions(list), param);
+        if (param === null) {
+          expect(result).toEqual({ session: null, missing: false });
+        } else if (list.includes(param)) {
+          expect(result.session?.id).toBe(param);
+          expect(result.missing).toBe(false);
+        } else {
+          expect(result).toEqual({ session: null, missing: true });
+        }
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  it('never reports missing before the list has loaded', () => {
+    fc.assert(
+      fc.property(fc.option(fc.string()), (param) => {
+        expect(resolveSelection(null, param)).toEqual({ session: null, missing: false });
+      }),
+      { numRuns: 200 },
+    );
+  });
 });
