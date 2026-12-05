@@ -36,7 +36,8 @@ export type SessionStatus =
   | 'ARCHIVED';
 
 export interface OnboardingSessionSummary {
-  /** Numeric on the wire; normalised to a string on the way in (#714). */
+  /** Numeric on the wire; normalised to a string on the way in (#714).
+   * Only `id` is normalised — `company`/`questionnaire` are still numbers. */
   id: string;
   company: string | null;
   company_name: string | null;
@@ -318,6 +319,11 @@ async function getList<T>(path: string): Promise<T[]> {
  * paths. Left as a number, `6 !== "6"` deselected a session the moment its
  * own click pushed the URL (#714). Every function returning a session runs
  * it through here, so `OnboardingSessionSummary.id: string` holds.
+ *
+ * Only `id` is converted. `company` and `questionnaire` are typed
+ * `string | null` but still arrive as numbers; today they are only displayed
+ * or put into URLSearchParams, never compared. Convert them here before
+ * anything compares them.
  */
 export function normaliseSession<T extends { id: string | number }>(
   session: T,

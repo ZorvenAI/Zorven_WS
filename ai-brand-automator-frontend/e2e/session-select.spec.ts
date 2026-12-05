@@ -35,7 +35,9 @@ function mintTokens(): Auth {
     `s = OnboardingSession.objects.get(pk=${SESSION_ID})`,
     't = TenantAwareRefreshToken.for_user(s.created_by)',
     't["active_tenant_id"] = s.tenant_id',
-    'print("E2E_TOKENS=" + json.dumps({"access": str(t.access_token), "refresh": str(t), "tenant": str(s.tenant_id), "company": s.company.name}))',
+    // company is nullable; the sidebar shows 'Unassigned company' then.
+    'company = s.company.name if s.company else "Unassigned company"',
+    'print("E2E_TOKENS=" + json.dumps({"access": str(t.access_token), "refresh": str(t), "tenant": str(s.tenant_id), "company": company}))',
   ].join('\n');
   const out = execFileSync(
     'docker',
@@ -66,8 +68,9 @@ async function signIn(page: Page) {
 /** The sidebar row is "<company> <date> <status>"; the header's workspace
  * switcher is also named after the company, so anchor on the date. */
 function sessionRow(page: Page) {
+  const company = auth.company.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return page.getByRole('button', {
-    name: new RegExp(`^${auth.company} \\d+/\\d+/\\d{4}`),
+    name: new RegExp(`^${company} \\d+/\\d+/\\d{4}`),
   });
 }
 
@@ -80,8 +83,14 @@ test('one click opens the session and it stays open', async ({ page }) => {
 
   const overview = page.getByRole('tab', { name: 'Overview' });
   await expect(overview).toBeVisible();
-  // The old bug cleared the selection right after the URL push.
-  await page.waitForTimeout(2_000);
+  // The old bug cleared the selection in the render that followed the URL
+  // push, unmounting the overview. Wait for the overview to finish its own
+  // fetch, which is only reachable if the selection survived that render,
+  // rather than for a fixed time a slow dev server could outlast.
+  // (The Overview tab and the overview body mount in the same render.)
+  await expect(page.getByText('Loading questions…')).toHaveCount(0, {
+    timeout: 30_000,
+  });
   await expect(overview).toBeVisible();
   await expect(page.getByText('Select a session to get started')).toHaveCount(0);
 });
