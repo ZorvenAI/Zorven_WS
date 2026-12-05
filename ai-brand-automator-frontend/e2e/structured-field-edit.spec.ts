@@ -12,12 +12,18 @@
  * both rows' review state and afterAll restores it exactly, so the session
  * is left as it was found. The restore runs even if a test fails. It
  * refuses to start where Kafka is enabled (see assertNoDownstreamSideEffects).
+ * If a run is killed before afterAll, the next run restores the rows first
+ * (see PENDING_RESTORE). While it runs, anyone viewing the session sees the
+ * test values for a few seconds.
  *
  * Sign-in: no password is typed. A JWT for the session's owner is minted in
  * the backend container, as POST /tenants/switch/ mints one.
  */
 
 import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { expect, test, type Locator, type Page } from '@playwright/test';
 
@@ -135,10 +141,23 @@ let snapshot = '';
 test.describe.configure({ mode: 'serial' });
 test.setTimeout(120_000);
 
+/**
+ * The snapshot also lives on disk until the restore has run. A run killed
+ * hard (SIGKILL, a cancelled job) skips afterAll; the next run finds the
+ * file and puts the rows back before taking a fresh snapshot. Outside
+ * test-results/, which Playwright empties at the start of every run.
+ */
+const PENDING_RESTORE = join(tmpdir(), `zorven-e2e-712-session-${SESSION_ID}.json`);
+
 test.beforeAll(() => {
   assertNoDownstreamSideEffects();
+  if (existsSync(PENDING_RESTORE)) {
+    restoreRows(readFileSync(PENDING_RESTORE, 'utf8'));
+    rmSync(PENDING_RESTORE);
+  }
   auth = mintTokens();
   snapshot = snapshotRows();
+  writeFileSync(PENDING_RESTORE, snapshot);
 });
 
 // Each test starts from the rows as found: an EDITED row has no Edit button
@@ -149,7 +168,10 @@ test.beforeEach(() => {
 });
 
 test.afterAll(() => {
-  if (snapshot) restoreRows(snapshot);
+  if (snapshot) {
+    restoreRows(snapshot);
+    rmSync(PENDING_RESTORE, { force: true });
+  }
 });
 
 async function openReview(page: Page) {

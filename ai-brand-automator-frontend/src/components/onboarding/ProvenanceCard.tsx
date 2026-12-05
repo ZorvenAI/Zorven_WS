@@ -50,6 +50,11 @@ export function editorKind(field: string): EditorKind {
   return 'text';
 }
 
+/** An empty value of the field's shape, as editable JSON. */
+function emptyJsonFor(field: string): string {
+  return field === 'digital_presence' ? '{}' : '[]';
+}
+
 /** The text box's starting content. */
 function editText(value: unknown): string {
   if (value === null || value === undefined) return '';
@@ -67,7 +72,12 @@ export function editErrorMessage(err: unknown): string {
   // Only a 4xx is about the value. A 5xx, a gateway error or no response at
   // all is not, and saying "check your value" would send the reviewer off
   // changing correct input.
-  if (status < 400 || status >= 500) {
+  if (status >= 500) {
+    // The server answered but failed. Retrying the same value may fail the
+    // same way, so don't call it a connection problem.
+    return 'The server hit an error saving this value. Your changes are still here; try again, and if it keeps failing, report it.';
+  }
+  if (status < 400) {
     return 'Could not reach the server. Your changes are still here; try Save again.';
   }
   const body = raw.replace(/^Error:\s*/, '').replace(/^API \d+:\s*/, '');
@@ -136,7 +146,16 @@ export default function ProvenanceCard({
     setEditError(null);
     if (kind === 'budget') setBudget(parseBudget(currentValue));
     else if (kind === 'channels') setChannels(parseSalesChannels(currentValue));
-    else setEditValue(editText(currentValue));
+    else if (kind === 'json' && typeof currentValue === 'string') {
+      // Stored as plain text, the shape #712 refuses: start from an empty
+      // value of the right shape. The text stays visible above the box.
+      setEditValue(currentValue.trim() === '' ? '' : emptyJsonFor(row.field_name));
+      setEditError(
+        currentValue.trim() === ''
+          ? null
+          : 'This value was saved as plain text. Re-enter it in the box as JSON.',
+      );
+    } else setEditValue(editText(currentValue));
     setEditing(true);
   };
 

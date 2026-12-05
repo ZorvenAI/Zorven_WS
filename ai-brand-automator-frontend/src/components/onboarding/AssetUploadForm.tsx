@@ -14,6 +14,7 @@ import {
   emptyBudget,
   parseBudget,
   parseSalesChannels,
+  optionsWith,
   periodLabel,
   serializeBudget,
   serializeSalesChannels,
@@ -712,7 +713,7 @@ export function AssetUploadForm() {
               onChange={(e) => setBudgetRange({ ...budgetRange, currency: e.target.value })}
               className="select-dark"
             >
-              {CURRENCY_OPTIONS.map((c) => (
+              {optionsWith(CURRENCY_OPTIONS, budgetRange.currency).map((c) => (
                 <option key={c} value={c}>{c}</option>
               ))}
             </select>
@@ -737,7 +738,7 @@ export function AssetUploadForm() {
               onChange={(e) => setBudgetRange({ ...budgetRange, period: e.target.value })}
               className="select-dark"
             >
-              {PERIOD_OPTIONS.map((p) => (
+              {optionsWith(PERIOD_OPTIONS, budgetRange.period).map((p) => (
                 <option key={p} value={p}>{periodLabel(p)}</option>
               ))}
             </select>

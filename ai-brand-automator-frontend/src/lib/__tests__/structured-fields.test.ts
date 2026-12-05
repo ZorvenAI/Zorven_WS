@@ -8,6 +8,7 @@ import fc from 'fast-check';
 
 import {
   PERIOD_OPTIONS,
+  optionsWith,
   STRUCTURED_FIELDS,
   parseBudget,
   parseSalesChannels,
@@ -100,4 +101,22 @@ it('names exactly the seven JSON fields on Company', () => {
     'products_services',
     'sales_channels',
   ]);
+});
+
+describe('optionsWith', () => {
+  it('adds a value outside the shortlist first, so the select shows it', () => {
+    expect(optionsWith(['INR', 'USD'], 'JPY')).toEqual(['JPY', 'INR', 'USD']);
+  });
+
+  it('leaves the shortlist alone for a listed or empty value', () => {
+    expect(optionsWith(['INR', 'USD'], 'USD')).toEqual(['INR', 'USD']);
+    expect(optionsWith(['INR', 'USD'], '')).toEqual(['INR', 'USD']);
+  });
+});
+
+it('round-trips extra keys on budget and channels', () => {
+  const budget = { currency: 'INR', min: 1, period: 'monthly', note: 'x' };
+  expect(serializeBudget(parseBudget(budget))).toEqual(budget);
+  const channels = [{ channel: 'retail', share: 0.4 }];
+  expect(serializeSalesChannels(parseSalesChannels(channels))).toEqual(channels);
 });

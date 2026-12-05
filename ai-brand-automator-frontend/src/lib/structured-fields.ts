@@ -40,11 +40,30 @@ export interface BudgetRange {
   min: string;
   max: string;
   period: string;
+  /** Keys the form doesn't edit, carried through unchanged on save. */
+  extra?: Record<string, unknown>;
 }
 
 export interface SalesChannel {
   channel: string;
   notes: string;
+  /** Keys the form doesn't edit, carried through unchanged on save. */
+  extra?: Record<string, unknown>;
+}
+
+function extraKeys(
+  v: Record<string, unknown>,
+  edited: readonly string[],
+): Record<string, unknown> | undefined {
+  const rest = Object.fromEntries(Object.entries(v).filter(([k]) => !edited.includes(k)));
+  return Object.keys(rest).length > 0 ? rest : undefined;
+}
+
+/** The select's options: the shortlist, plus *current* first when it isn't
+ * in it — a controlled select whose value has no option shows the first
+ * option while sending the hidden value. */
+export function optionsWith(options: readonly string[], current: string): string[] {
+  return options.includes(current) || !current ? [...options] : [current, ...options];
 }
 
 export const emptyBudget = (): BudgetRange => ({
@@ -84,6 +103,7 @@ export function parseBudget(val: unknown): BudgetRange {
     min: v.min != null ? String(v.min) : '',
     max: v.max != null ? String(v.max) : '',
     period: normalisePeriod(String(v.period || 'monthly')),
+    extra: extraKeys(v, ['currency', 'min', 'max', 'period']),
   };
 }
 
@@ -91,7 +111,12 @@ export function parseBudget(val: unknown): BudgetRange {
 export function serializeBudget(b: BudgetRange): Record<string, unknown> | null {
   const min = b.min.trim() ? Number(b.min) : null;
   if (min == null || isNaN(min)) return null;
-  const obj: Record<string, unknown> = { currency: b.currency, min, period: b.period };
+  const obj: Record<string, unknown> = {
+    ...b.extra,
+    currency: b.currency,
+    min,
+    period: b.period,
+  };
   const max = b.max.trim() ? Number(b.max) : null;
   if (max != null && !isNaN(max)) obj.max = max;
   return obj;
@@ -104,16 +129,17 @@ export function parseSalesChannels(val: unknown): SalesChannel[] {
     .map((s) => ({
       channel: String(s.channel || ''),
       notes: String(s.notes || ''),
+      extra: extraKeys(s, ['channel', 'notes']),
     }));
 }
 
 /** `null` for an empty list: the wizard stores "no channels" as null. */
 export function serializeSalesChannels(
   items: SalesChannel[],
-): Array<Record<string, string>> | null {
+): Array<Record<string, unknown>> | null {
   if (items.length === 0) return null;
   return items.map((s) => {
-    const obj: Record<string, string> = { channel: s.channel };
+    const obj: Record<string, unknown> = { ...s.extra, channel: s.channel };
     if (s.notes.trim()) obj.notes = s.notes.trim();
     return obj;
   });

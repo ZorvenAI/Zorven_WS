@@ -13,6 +13,7 @@ import {
   CURRENCY_OPTIONS,
   PERIOD_OPTIONS,
   isKnownPeriod,
+  optionsWith,
   periodLabel,
   type BudgetRange,
   type SalesChannel,
@@ -29,11 +30,7 @@ export function BudgetEditor({
 }) {
   // A stored currency outside the shortlist (any ISO code is valid) stays
   // selectable rather than silently switching to INR.
-  const currencies: string[] = (CURRENCY_OPTIONS as readonly string[]).includes(
-    value.currency,
-  )
-    ? [...CURRENCY_OPTIONS]
-    : [value.currency, ...CURRENCY_OPTIONS];
+  const currencies = optionsWith(CURRENCY_OPTIONS, value.currency);
 
   return (
     <fieldset className="grid grid-cols-2 gap-2 md:grid-cols-4">

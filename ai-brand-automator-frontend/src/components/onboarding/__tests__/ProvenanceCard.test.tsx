@@ -368,12 +368,88 @@ describe('ProvenanceCard values outside the known options (#712 review)', () => 
   });
 });
 
+describe('ProvenanceCard #717 review', () => {
+  it('keeps budget keys the editor does not show', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(
+      <ProvenanceCard
+        row={row({
+          field_name: 'marketing_budget_range',
+          extracted_value: { currency: 'INR', min: 50000, period: 'monthly', note: 'flexible' },
+        })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.change(screen.getByLabelText('Period'), { target: { value: 'quarterly' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(onEdit.mock.calls[0][1]).toEqual({
+      currency: 'INR',
+      min: 50000,
+      period: 'quarterly',
+      note: 'flexible',
+    });
+  });
+
+  it('keeps channel keys the editor does not show', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(
+      <ProvenanceCard
+        row={row({
+          field_name: 'sales_channels',
+          extracted_value: [{ channel: 'retail', share: 0.4 }],
+        })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(onEdit.mock.calls[0][1]).toEqual([{ channel: 'retail', share: 0.4 }]);
+  });
+
+  it('opens a json field stored as plain text with an empty list and a hint', () => {
+    render(
+      <ProvenanceCard
+        row={row({ field_name: 'audience_languages', extracted_value: 'English, Hindi' })}
+        onEdit={async () => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByRole('textbox')).toHaveValue('[]');
+    expect(screen.getByRole('alert')).toHaveTextContent('saved as plain text');
+  });
+
+  it('opens digital presence stored as text with an empty object', () => {
+    render(
+      <ProvenanceCard
+        row={row({ field_name: 'digital_presence', extracted_value: 'acme.com' })}
+        onEdit={async () => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByRole('textbox')).toHaveValue('{}');
+  });
+});
+
 describe('editErrorMessage', () => {
-  it('does not blame the value for a server or network failure', () => {
-    const retry = 'Could not reach the server. Your changes are still here; try Save again.';
-    expect(editErrorMessage(new Error('API 500: <html>oops</html>'))).toBe(retry);
-    expect(editErrorMessage(new Error('API 502: Bad Gateway'))).toBe(retry);
-    expect(editErrorMessage(new TypeError('Failed to fetch'))).toBe(retry);
+  it('tells a server error apart from no connection', () => {
+    expect(editErrorMessage(new Error('API 500: <html>oops</html>'))).toMatch(
+      /^The server hit an error saving this value/,
+    );
+    expect(editErrorMessage(new Error('API 502: Bad Gateway'))).toMatch(
+      /^The server hit an error/,
+    );
+    expect(editErrorMessage(new TypeError('Failed to fetch'))).toBe(
+      'Could not reach the server. Your changes are still here; try Save again.',
+    );
   });
 
   it('uses a plain sentence for a 4xx without a json reason', () => {
