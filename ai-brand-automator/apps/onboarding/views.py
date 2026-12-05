@@ -1605,6 +1605,9 @@ class FieldProvenanceViewSet(
                 "updated_at",
             ]
         )
+        # Same transaction as the row: the profile and the review never
+        # disagree, and a failed write takes the edit (and its event) with it.
+        _write_reviewed_value(row)
 
         emit_provenance_reviewed(
             tenant_id=row.tenant_id,
@@ -1637,6 +1640,49 @@ class FieldProvenanceViewSet(
         )
 
         return Response(self.get_serializer(row).data)
+
+
+def _write_reviewed_value(row) -> None:
+    """Put a reviewer's edit into the company profile (#719).
+
+    The wizard writes the profile and then the review row; the review screen
+    used to write only the row, so the profile kept the value the reviewer
+    had just corrected. Called inside ``edit``'s transaction, after the #712
+    shape check, so ``final_value`` already meets the profile's rules.
+
+    Only the one field is saved, so a wizard save of another field made
+    meanwhile is kept; ``post_save`` still queues the RAG sync. ``None``
+    never arrives: ``ProvenanceEditSerializer`` refuses it, and a discard is
+    the field's own empty value (``[]``, ``""``).
+    """
+    if row.model_name != "Company" or row.field_name not in all_mapped_fields():
+        return
+    company = (
+        Company.objects.select_for_update()
+        .filter(onboarding_sessions=row.session_id)
+        .first()
+    )
+    if company is None:
+        return
+    setattr(company, row.field_name, row.final_value)
+    company.save(update_fields=[row.field_name, "updated_at"])
+
+
+def _reviewed_fields(company, fields) -> set[str]:
+    """Fields of ``company`` a person has settled or disputed (PG-06, #719).
+
+    CONFIRMED and EDITED values are the reviewer's; a CONFLICT is waiting for
+    one. A machine write may replace none of them -- the same rule
+    ``_generation_gaps`` applies to generated text.
+    """
+    return set(
+        FieldProvenance.objects.filter(
+            session__company=company,
+            model_name="Company",
+            field_name__in=list(fields),
+            status__in=(*PROTECTED_STATUSES, ProvenanceStatus.CONFLICT),
+        ).values_list("field_name", flat=True)
+    )
 
 
 def _as_text(value) -> str:
@@ -3687,9 +3733,22 @@ def patch_company_fields(request, pk):
     if error is not None:
         return error
 
-    company = Company.objects.filter(
-        Q(tenant=tenant) | Q(tenant__isnull=True), pk=pk
-    ).first()
+    with db_transaction.atomic():
+        return _patch_company_fields_locked(request, tenant, pk)
+
+
+def _patch_company_fields_locked(request, tenant, pk):
+    """Body of ``patch_company_fields``, holding the company row's lock.
+
+    The lock serialises this write with a reviewer's edit (#719), which takes
+    the same lock: whichever comes second sees the other's result, so a run
+    that started before the edit cannot write over it.
+    """
+    company = (
+        Company.objects.select_for_update()
+        .filter(Q(tenant=tenant) | Q(tenant__isnull=True), pk=pk)
+        .first()
+    )
     if company is None:
         return Response(
             {"error": "Company not found"},
@@ -3713,6 +3772,17 @@ def patch_company_fields(request, pk):
     # OIA still recorded provenance for all of them -- so review showed
     # values the company record never received. Valid fields are saved; the
     # rest are named, and OIA records provenance only for what was written.
+    # PG-06, enforced here as well as in OIA (#719). OIA checks protection
+    # before a slow model call; a reviewer can edit in between, and the edit
+    # now writes the profile. Under the lock this check sees that edit. The
+    # field is left out of ``fields_written``, so OIA records no provenance
+    # for it either.
+    protected = sorted(_reviewed_fields(company, accepted_data))
+    for name in protected:
+        del accepted_data[name]
+    if protected:
+        logger.info("patch_company_fields_protected_fields: %s", protected)
+
     valid: dict = {}
     invalid: dict = {}
     for name, value in accepted_data.items():
@@ -3733,7 +3803,11 @@ def patch_company_fields(request, pk):
         serializer.save()
 
     return Response(
-        {"fields_written": list(valid.keys()), "invalid_fields": invalid},
+        {
+            "fields_written": list(valid.keys()),
+            "invalid_fields": invalid,
+            "protected_fields": protected,
+        },
         status=http.HTTP_200_OK,
     )
 
