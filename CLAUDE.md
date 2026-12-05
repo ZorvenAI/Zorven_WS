@@ -104,7 +104,17 @@ npm test             # Jest (60% coverage threshold)
 npm test -- path/to/file.test.tsx   # Single test file
 npm run test:e2e     # Playwright end-to-end
 npx tsc --noEmit     # TypeScript check only
+
+# Live-stack e2e: need the local docker stack + `npm run dev`; not in CI
+E2E_LIVE_STACK=1 npx playwright test e2e/session-select.spec.ts
 ```
+
+**Jest and ESM.** `jest.setup.js` replaces `react-markdown`, `remark-gfm` and `rehype-highlight` with stand-ins for every suite. A suite that asserts on rendered markdown opts out with `jest.unmock('react-markdown'); jest.unmock('remark-gfm');` (see `ProvenanceCard.test.tsx`). If a new ESM-only package fails to load under Jest, add it to `ESM_PACKAGES` in `jest.config.js`. Frontend property tests use `fast-check` (a dev dependency).
+
+**Live-stack Playwright specs** (`review-display`, `session-select`, `structured-field-edit`) are listed in `playwright.config.ts` only when `E2E_LIVE_STACK` is set, because CI has no backend. They sign in without a password: the spec mints a JWT inside the backend container with `TenantAwareRefreshToken.for_user(user)` and sets `t["active_tenant_id"] = tenant_id`. The server reads the workspace from that claim, not from the `X-Tenant-ID` header. They default to OIA session 6 (`E2E_REVIEW_SESSION` overrides). The local stack uses the **production** Neon DB (see Full Stack), so:
+- read-only specs are the default;
+- a spec that writes must snapshot the rows it touches and restore them before each test and afterwards (`structured-field-edit.spec.ts` also keeps the snapshot in `$TMPDIR` so a killed run is repaired by the next one);
+- it must refuse to run when Kafka is enabled (Django `ONBOARDING_KAFKA_ENABLED`, OIA `OIA_KAFKA_BOOTSTRAP_SERVERS`), because EVT-109 and golden-dataset candidates can't be restored.
 
 ### Microservices (all FastAPI + Python 3.12)
 
@@ -140,6 +150,11 @@ docker compose down -v                                        # Tear down
 See `deployment/CLAUDE.md` for profiles, port mapping, and CI/CD details.
 
 **Frontend Docker build** requires `output: "standalone"` in `next.config.ts` — without it the `COPY --from=builder /app/.next/standalone` step fails.
+
+**Local stack facts:**
+- **The local backend's `DATABASE_URL` is the production Neon DB**, shared with the live `zorven-backend`. Local writes are production writes: test read-only, or snapshot and restore. Copying data out of it needs the owner's OK.
+- The backend containers bind-mount `ai-brand-automator/` at `/app`, but run gunicorn **without reload**. After changing Django code, restart the four containers that run it: `docker restart ai-brand-automator-backend ai-brand-automator-backend-ws ai-brand-automator-celery-worker ai-brand-automator-celery-beat`. No other service runs Django code.
+- Run one-off Django code with `docker exec ai-brand-automator-backend python manage.py shell -c '...'`.
 
 ## Architecture
 
@@ -196,6 +211,12 @@ Pipeline apps (`data_ingestion/`, `media_curation/`, `rag_index/`) use **Pydanti
 **URL mounting** (`brand_automator/urls.py`): wizard at `path("")`, OIA sessions at `path("onboarding/")`, integrations at `path("integrations/")`.
 
 **Event emission** (`apps/onboarding/events.py`): Only EVT-109 (`onboarding.provenance.reviewed`). Payload carries **no field values** (privacy constraint) — only `field_name`, `action`, `edit_distance`, `classification`. Gated on `ONBOARDING_KAFKA_ENABLED`.
+
+**OIA review (Key Findings) rules:**
+- **Session ids are numbers on the wire** but `string` in the frontend types. Anything that reads session JSON must go through `normaliseSession` in `src/lib/onboarding-sessions.ts`, or `===` against a URL param silently fails (#714). Only `id` is normalised; `company` and `questionnaire` are still numbers.
+- **`/onboarding?session=<id>&tab=<tab>` is the canonical link.** `OnboardingUnified` resolves it against the sidebar's list (`onSessionsLoaded`, `resolveSelection`). While a meeting records, the URL may not leave the recording session, either by click or by back/forward.
+- **`POST /onboarding/provenance/{id}/edit/` validates `final_value`** with `validate_company_field` (`onboarding/serializers.py`): the same rules as a PATCH to `/companies/` (`OnboardingFieldShapesMixin` for the seven JSON fields, the model field's own rules for text). The review card and the wizard share their budget and sales-channel parse/serialise helpers in `src/lib/structured-fields.ts`; keep both callers on it.
+- **Review-screen edits don't reach `Company`** (#719): they set only `FieldProvenance.final_value`, which only the onboarding PDF, the golden-candidate task and the review screen read. Wizard edits write both. Don't assume a reviewed value is in the profile.
 
 ### Service-to-Service Authentication
 
@@ -448,7 +469,7 @@ Conventional commits: `feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`
 
 - **Kafka**: Mocked at import time via `sys.modules` in `conftest.py`
 - **Gemini AI**: Falls back to mock data when `GOOGLE_API_KEY` is absent
-- **GCS**: Mocked via `unittest.mock.patch`
+- **GCS**: Mocked via `unittest.mock.patch`, but some tests (signed URLs in `onboarding/tests/test_file_browser.py`, `generate_onboarding_pdf` in `onboarding/tests/test_views.py`) still need Application Default Credentials locally. If they fail with "Reauthentication is needed", run `gcloud auth application-default login`; `gcloud auth login` is a separate credential and doesn't fix them.
 - **Email**: Redirected to `locmem.EmailBackend` (autouse fixture)
 - **Test markers**: `unit`, `integration`, `property`, `hypothesis`, `slow`, `skip_ci`, `gcp`, `asyncio`
 - **Test pyramid**: 70% unit / 25% integration / 5% property
