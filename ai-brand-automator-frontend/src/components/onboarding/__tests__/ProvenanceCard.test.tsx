@@ -308,9 +308,76 @@ describe('ProvenanceCard structured edit (#712)', () => {
   });
 });
 
+describe('ProvenanceCard values outside the known options (#712 review)', () => {
+  it('maps "annually" to annual so a budget edit can be saved', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(
+      <ProvenanceCard
+        row={row({
+          field_name: 'marketing_budget_range',
+          extracted_value: { currency: 'USD', min: 2000, period: 'annually' },
+        })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByLabelText('Period')).toHaveValue('annual');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(onEdit.mock.calls[0][1]).toMatchObject({ period: 'annual' });
+  });
+
+  it('shows an unsupported period instead of masking it as Monthly', () => {
+    render(
+      <ProvenanceCard
+        row={row({
+          field_name: 'marketing_budget_range',
+          extracted_value: { currency: 'USD', min: 2000, period: 'weekly' },
+        })}
+        onEdit={async () => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const period = screen.getByLabelText('Period');
+    expect(period).toHaveValue('weekly');
+    expect(within(period).getByRole('option', { name: /weekly \(choose another\)/ })).toBeInTheDocument();
+  });
+
+  it('lists an unknown channel so it can be removed before saving', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(
+      <ProvenanceCard
+        row={row({
+          field_name: 'sales_channels',
+          extracted_value: [{ channel: 'b2b' }, { channel: 'retail' }],
+        })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByText('b2b')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove b2b' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(onEdit.mock.calls[0][1]).toEqual([{ channel: 'retail' }]);
+  });
+});
+
 describe('editErrorMessage', () => {
-  it('falls back to a plain sentence for a non-json error', () => {
-    expect(editErrorMessage(new Error('API 500: <html>oops</html>'))).toBe(
+  it('does not blame the value for a server or network failure', () => {
+    const retry = 'Could not reach the server. Your changes are still here; try Save again.';
+    expect(editErrorMessage(new Error('API 500: <html>oops</html>'))).toBe(retry);
+    expect(editErrorMessage(new Error('API 502: Bad Gateway'))).toBe(retry);
+    expect(editErrorMessage(new TypeError('Failed to fetch'))).toBe(retry);
+  });
+
+  it('uses a plain sentence for a 4xx without a json reason', () => {
+    expect(editErrorMessage(new Error('API 400: bad'))).toBe(
       'Could not save this value. Please check it and try again.',
     );
   });

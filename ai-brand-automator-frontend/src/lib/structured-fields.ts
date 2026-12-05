@@ -54,6 +54,28 @@ export const emptyBudget = (): BudgetRange => ({
   period: 'monthly',
 });
 
+/** Spellings extraction has produced for the server's periods. */
+const PERIOD_ALIASES: Record<string, string> = {
+  month: 'monthly',
+  monthly: 'monthly',
+  quarter: 'quarterly',
+  quarterly: 'quarterly',
+  annual: 'annual',
+  annually: 'annual',
+  yearly: 'annual',
+  year: 'annual',
+};
+
+/** The server's period for *raw*, or *raw* unchanged when there is none
+ * (e.g. "weekly"), so an editor can show it rather than mask it. */
+export function normalisePeriod(raw: string): string {
+  return PERIOD_ALIASES[raw.trim().toLowerCase()] ?? raw;
+}
+
+export function isKnownPeriod(period: string): boolean {
+  return (PERIOD_OPTIONS as readonly string[]).includes(period);
+}
+
 export function parseBudget(val: unknown): BudgetRange {
   if (!val || typeof val !== 'object' || Array.isArray(val)) return emptyBudget();
   const v = val as Record<string, unknown>;
@@ -61,7 +83,7 @@ export function parseBudget(val: unknown): BudgetRange {
     currency: String(v.currency || 'INR'),
     min: v.min != null ? String(v.min) : '',
     max: v.max != null ? String(v.max) : '',
-    period: String(v.period || 'monthly'),
+    period: normalisePeriod(String(v.period || 'monthly')),
   };
 }
 

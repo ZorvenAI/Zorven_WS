@@ -63,6 +63,13 @@ function editText(value: unknown): string {
 /** A refused edit's reason, from `editProvenance`'s `API 400: {...}` error. */
 export function editErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
+  const status = Number(/^(?:Error:\s*)?API (\d{3}):/.exec(raw)?.[1] ?? 0);
+  // Only a 4xx is about the value. A 5xx, a gateway error or no response at
+  // all is not, and saying "check your value" would send the reviewer off
+  // changing correct input.
+  if (status < 400 || status >= 500) {
+    return 'Could not reach the server. Your changes are still here; try Save again.';
+  }
   const body = raw.replace(/^Error:\s*/, '').replace(/^API \d+:\s*/, '');
   try {
     const parsed = JSON.parse(body) as unknown;

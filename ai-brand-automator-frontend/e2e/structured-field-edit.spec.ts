@@ -10,7 +10,8 @@
  * THIS WRITES TO THE SHARED DB: it edits the session's
  * marketing_budget_range and sales_channels review rows. beforeAll records
  * both rows' review state and afterAll restores it exactly, so the session
- * is left as it was found. The restore runs even if a test fails.
+ * is left as it was found. The restore runs even if a test fails. It
+ * refuses to start where Kafka is enabled (see assertNoDownstreamSideEffects).
  *
  * Sign-in: no password is typed. A JWT for the session's owner is minted in
  * the backend container, as POST /tenants/switch/ mints one.
@@ -94,6 +95,40 @@ function restoreRows(saved: string): void {
   );
 }
 
+const OIA_CONTAINER =
+  process.env.E2E_OIA_CONTAINER ?? 'ai-brand-automator-onboarding-intelligence';
+
+/**
+ * An accepted edit of an extracted row also emits EVT-109 and asks OIA to
+ * record a golden-dataset candidate. Restoring the rows can't take those
+ * back, so the spec runs only where neither can leave the stack: Django's
+ * ONBOARDING_KAFKA_ENABLED off, and OIA with no Kafka bootstrap servers
+ * (its producer is then absent and the candidate is dropped).
+ */
+function assertNoDownstreamSideEffects(): void {
+  const djangoKafka = djangoShell(
+    [
+      'from django.conf import settings',
+      'print("E2E_KAFKA=" + str(bool(settings.ONBOARDING_KAFKA_ENABLED)))',
+    ].join('\n'),
+    'E2E_KAFKA',
+  );
+  // `sh -c` so an unset variable prints nothing instead of failing.
+  const oiaKafka = execFileSync(
+    'docker',
+    ['exec', OIA_CONTAINER, 'sh', '-c', 'echo "${OIA_KAFKA_BOOTSTRAP_SERVERS:-}"'],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+  ).trim();
+  if (djangoKafka !== 'False' || oiaKafka !== '') {
+    throw new Error(
+      'Refusing to run: Kafka is enabled (Django ONBOARDING_KAFKA_ENABLED=' +
+        `${djangoKafka}, OIA_KAFKA_BOOTSTRAP_SERVERS=${oiaKafka ? 'set' : 'empty'}). ` +
+        'Accepted edits would publish EVT-109 and golden-dataset candidates ' +
+        'that restoring the rows cannot undo.',
+    );
+  }
+}
+
 let auth: Auth;
 let snapshot = '';
 
@@ -101,6 +136,7 @@ test.describe.configure({ mode: 'serial' });
 test.setTimeout(120_000);
 
 test.beforeAll(() => {
+  assertNoDownstreamSideEffects();
   auth = mintTokens();
   snapshot = snapshotRows();
 });

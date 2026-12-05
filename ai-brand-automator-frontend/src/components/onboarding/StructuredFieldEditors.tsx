@@ -12,6 +12,7 @@ import { SALES_CHANNEL_OPTIONS } from '@/lib/provenance-format';
 import {
   CURRENCY_OPTIONS,
   PERIOD_OPTIONS,
+  isKnownPeriod,
   periodLabel,
   type BudgetRange,
   type SalesChannel,
@@ -73,6 +74,11 @@ export function BudgetEditor({
         onChange={(e) => onChange({ ...value, period: e.target.value })}
         className="select-dark text-sm"
       >
+        {/* A period the server doesn't accept (e.g. "weekly") is shown as it
+            is, so the select doesn't claim "Monthly" while sending it. */}
+        {!isKnownPeriod(value.period) && (
+          <option value={value.period}>{value.period} (choose another)</option>
+        )}
         {PERIOD_OPTIONS.map((p) => (
           <option key={p} value={p}>
             {periodLabel(p)}
@@ -101,9 +107,34 @@ export function SalesChannelsEditor({
   const setNotes = (channel: string, notes: string) =>
     onChange(value.map((s) => (s.channel === channel ? { ...s, notes } : s)));
 
+  // Entries outside the six channels (e.g. "b2b", or one with no channel)
+  // are kept visible and removable: hidden, they would ride along on every
+  // save and the server would refuse it with nothing on screen to fix.
+  const known = new Set<string>(SALES_CHANNEL_OPTIONS.map((o) => o.value));
+  const unknown = value.filter((s) => !known.has(s.channel));
+
   return (
     <fieldset className="space-y-2">
       <legend className="sr-only">{label}</legend>
+      {unknown.length > 0 && (
+        <div className="space-y-1 rounded border border-amber-500/30 bg-amber-500/5 p-2">
+          <p className="text-xs text-amber-300">
+            Not a recognised channel. Remove it and pick one below.
+          </p>
+          {unknown.map((s, i) => (
+            <div key={`${s.channel}-${i}`} className="flex items-center gap-2 text-sm text-brand-silver">
+              <span>{s.channel || '(no channel)'}</span>
+              <button
+                type="button"
+                onClick={() => onChange(value.filter((entry) => entry !== s))}
+                className="rounded px-1.5 text-xs text-red-400 hover:bg-red-500/10"
+              >
+                Remove {s.channel || 'blank channel'}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       {SALES_CHANNEL_OPTIONS.map((opt) => {
         const active = value.find((s) => s.channel === opt.value);
         return (

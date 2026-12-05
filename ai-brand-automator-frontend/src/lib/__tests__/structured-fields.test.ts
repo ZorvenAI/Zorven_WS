@@ -21,6 +21,15 @@ describe('budget', () => {
     expect(serializeBudget(parseBudget(stored))).toEqual(stored);
   });
 
+  it.each([
+    ['annually', 'annual'],
+    ['Yearly', 'annual'],
+    ['month', 'monthly'],
+    ['weekly', 'weekly'],
+  ])('normalises period %s to %s', (raw, expected) => {
+    expect(parseBudget({ currency: 'USD', min: 1, period: raw }).period).toBe(expected);
+  });
+
   it('has no budget to save without a minimum', () => {
     expect(serializeBudget(parseBudget(null))).toBeNull();
   });

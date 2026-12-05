@@ -149,6 +149,24 @@ def test_text_field_still_accepts_text(public_tenant, admin):
     assert resp.status_code == 200
 
 
+@pytest.mark.parametrize(
+    "field_name, bad, good",
+    [
+        ("signatory_email", "jane at acme", "jane@acme.example"),
+        ("website", "not a url", "https://acme.example"),
+        ("legal_name", "x" * 300, "Acme Coffee LLP"),
+    ],
+)
+def test_text_fields_get_the_profiles_own_rules(
+    public_tenant, admin, field_name, bad, good
+):
+    """Email, URL and max_length, as a PATCH to /companies/ enforces them."""
+    row = _row(public_tenant, field_name, good)
+
+    assert _edit(admin, public_tenant, row, bad).status_code == 400
+    assert _edit(admin, public_tenant, row, good).status_code == 200
+
+
 # ── a refused edit changes nothing ──────────────────────────────────
 
 

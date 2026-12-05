@@ -269,6 +269,15 @@ def validate_company_field(field_name: str, value):
     if isinstance(field, (dj_models.CharField, dj_models.TextField)):
         if not isinstance(value, str):
             raise serializers.ValidationError(f"{field_name} must be text.")
+        # The model field's own rules — max_length, EmailField and URLField
+        # validators, blank — which is what the profile's ModelSerializer
+        # enforces too.
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        try:
+            field.clean(value, None)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(list(exc.messages))
     return value
 
 
