@@ -24,6 +24,12 @@ had made it in the wizard.
   `POST /onboarding/provenance/{id}/edit/` on a `Company` row sets that field
   on the session's `Company` to `final_value`. The write happens in the same
   transaction as the row update, so either both change or neither does.
+  *Added during implementation (security review):* only when the reviewer is
+  a tenant Admin, the role `PATCH /companies/` requires. An Editor (or KEY
+  delegate) may still edit the review row, but that edit doesn't reach the
+  profile; otherwise the review screen would let Editors change the profile.
+  Written-only contract fields (`signatory_email`, `billing_contact_email`,
+  `registration_number`) are never written, the same as for extraction.
 - **AC-2 Refused edits write nothing:** a 400 (bad shape, #712) or 403 (KEY
   field without an admin) leaves `Company` unchanged.
 - **AC-3 Extraction can't overwrite a reviewed value:** a later PROCESS run

@@ -1607,7 +1607,11 @@ class FieldProvenanceViewSet(
         )
         # Same transaction as the row: the profile and the review never
         # disagree, and a failed write takes the edit (and its event) with it.
-        _write_reviewed_value(row)
+        # Only for those allowed to change the profile directly: PATCH
+        # /companies/ is Admin-only, and an Editor (or a KEY delegate) may
+        # review but must not reach the profile through this side door.
+        if IsTenantAdmin().has_permission(request, self):
+            _write_reviewed_value(row)
 
         emit_provenance_reviewed(
             tenant_id=row.tenant_id,
@@ -1655,7 +1659,11 @@ def _write_reviewed_value(row) -> None:
     never arrives: ``ProvenanceEditSerializer`` refuses it, and a discard is
     the field's own empty value (``[]``, ``""``).
     """
-    if row.model_name != "Company" or row.field_name not in all_mapped_fields():
+    # The allow-list extraction writes through (``patch_company_fields``):
+    # contract details such as the signatory's email are never written from
+    # the review flow either.
+    writable = all_mapped_fields() - contract_fields.written_only_fields()
+    if row.model_name != "Company" or row.field_name not in writable:
         return
     company = (
         Company.objects.select_for_update()

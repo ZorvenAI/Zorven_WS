@@ -148,6 +148,35 @@ def test_key_edit_without_admin_leaves_company(tenant, session, editor):  # noqa
     assert _profile(session, "mission_statement") == "kept"
 
 
+def test_editor_edit_records_review_but_leaves_company(
+    tenant, session, editor  # noqa: F811
+):
+    """PATCH /companies/ is Admin-only, so an Editor's review edit may not
+    reach the profile by another route. The review row still records it."""
+    Company.objects.filter(pk=session.company_id).update(mission_statement="kept")
+    row = _row(session, "mission_statement", "kept")
+
+    resp = _edit(editor, tenant, row, "changed by an editor")
+
+    assert resp.status_code == 200, resp.data
+    row.refresh_from_db()
+    assert row.status == ProvenanceStatus.EDITED
+    assert row.final_value == "changed by an editor"
+    assert _profile(session, "mission_statement") == "kept"
+
+
+def test_contract_field_edit_leaves_company(tenant, session, admin):  # noqa: F811
+    """Written-only contract details stay out of reach, as for extraction."""
+    Company.objects.filter(pk=session.company_id).update(
+        signatory_email="owner@example.com"
+    )
+    row = _row(session, "signatory_email", "owner@example.com")
+
+    _edit(admin, tenant, row, "someone.else@example.com")
+
+    assert _profile(session, "signatory_email") == "owner@example.com"
+
+
 # ── AC-5 · the wizard's path gives the same result ────────────────────
 
 
