@@ -4,7 +4,11 @@
 
 import { render, screen, fireEvent, act } from '@testing-library/react';
 
-import TranscriptView from '@/components/onboarding/TranscriptView';
+import fc from 'fast-check';
+
+import TranscriptView, {
+  findSourceSegments,
+} from '@/components/onboarding/TranscriptView';
 import type { TranscriptSegment } from '@/lib/onboarding-sessions';
 
 beforeAll(() => {
@@ -202,4 +206,122 @@ it('deep link scrolls to segment at initialTime', () => {
     />,
   );
   expect(scrollSpy).toHaveBeenCalled();
+});
+
+// ── #709 follow-up · View source marks the line a field came from ──────────
+
+/**
+ * The shape session 6 showed: two microphones, so a long segment from the
+ * other mic (index 1) already covers the moment the source starts, and the
+ * source sentence itself (index 3) has a near-twin from the second mic (4).
+ * Before the fix, the panel centred index 1 and tinted the wrong line.
+ */
+const TWO_MIC: TranscriptSegment[] = [
+  seg({ text: 'What is your mission statement?', speaker: 0, t_start: 366.94, t_end: 370.74 }),
+  seg({ text: 'Our objective is dine-in reservations.', speaker: 1, t_start: 367.02, t_end: 375.72 }),
+  seg({ text: 'Okay, thank you.', speaker: 0, t_start: 371.46, t_end: 375.06 }),
+  seg({ text: 'To enrich our community through quality.', speaker: 1, t_start: 373.35, t_end: 382.05 }),
+  seg({ text: 'to enrich our community through quality', speaker: 0, t_start: 373.37, t_end: 382.03 }),
+  seg({ text: 'What hooks can we run?', speaker: 0, t_start: 374.73, t_end: 377.83 }),
+];
+const MISSION_SPAN = { t_start: 373.3485, t_end: 382.0485 };
+
+describe('source span', () => {
+  it('marks the matching segment and its second-microphone copy', () => {
+    render(
+      <TranscriptView
+        segments={TWO_MIC}
+        currentTime={MISSION_SPAN.t_start}
+        onSeek={jest.fn()}
+        initialTime={MISSION_SPAN.t_start}
+        sourceSpan={MISSION_SPAN}
+      />,
+    );
+
+    const rows = screen.getAllByTestId('transcript-segment');
+    const marked = rows.filter((r) => r.dataset.source === 'true');
+    expect(marked).toEqual([rows[3], rows[4]]);
+    expect(marked[0]).toHaveAttribute('aria-current', 'true');
+    expect(screen.getAllByText('Source')).toHaveLength(2);
+    // The playing-position tint is off: nothing else is highlighted.
+    expect(rows[1].className).not.toContain('bg-brand-electric/10');
+  });
+
+  it('centres the first source segment, not the earlier overlapping one', () => {
+    const scrollSpy = Element.prototype.scrollIntoView as jest.Mock;
+    scrollSpy.mockClear();
+
+    render(
+      <TranscriptView
+        segments={TWO_MIC}
+        currentTime={MISSION_SPAN.t_start}
+        onSeek={jest.fn()}
+        initialTime={MISSION_SPAN.t_start}
+        sourceSpan={MISSION_SPAN}
+      />,
+    );
+
+    const rows = screen.getAllByTestId('transcript-segment');
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
+    expect(scrollSpy.mock.contexts[0]).toBe(rows[3]);
+    expect(scrollSpy.mock.calls[0][0]).toEqual({ behavior: 'auto', block: 'center' });
+  });
+
+  it('falls back to segments inside the span when none match exactly', () => {
+    expect(findSourceSegments(TWO_MIC, { t_start: 366.9, t_end: 376.0 })).toEqual([0, 1, 2]);
+  });
+
+  it('keeps the time-based behaviour when nothing matches', () => {
+    const scrollSpy = Element.prototype.scrollIntoView as jest.Mock;
+    scrollSpy.mockClear();
+    const span = { t_start: 900, t_end: 905 };
+    expect(findSourceSegments(TWO_MIC, span)).toEqual([]);
+
+    render(
+      <TranscriptView
+        segments={TWO_MIC}
+        currentTime={368}
+        onSeek={jest.fn()}
+        initialTime={368}
+        sourceSpan={span}
+      />,
+    );
+
+    expect(screen.queryByText('Source')).toBeNull();
+    expect(scrollSpy).toHaveBeenCalled();
+  });
+
+  it('only ever marks qualifying segments, preferring exact matches', () => {
+    const segArb = fc
+      .tuple(fc.integer({ min: 0, max: 600 }), fc.integer({ min: 1, max: 30 }))
+      .map(([start, len]) => seg({ t_start: start / 2, t_end: (start + len) / 2 }));
+    fc.assert(
+      fc.property(
+        fc.array(segArb, { maxLength: 25 }),
+        fc.integer({ min: 0, max: 600 }),
+        fc.integer({ min: 1, max: 40 }),
+        (segs, a, len) => {
+          const span = { t_start: a / 2, t_end: (a + len) / 2 };
+          const eps = 0.05;
+          const exact = (s: TranscriptSegment) =>
+            Math.abs(s.t_start - span.t_start) <= eps &&
+            Math.abs(s.t_end - span.t_end) <= eps;
+          const inside = (s: TranscriptSegment) =>
+            s.t_start >= span.t_start - eps && s.t_end <= span.t_end + eps;
+
+          const got = findSourceSegments(segs, span);
+          const anyExact = segs.some(exact);
+          for (const i of got) {
+            expect(anyExact ? exact(segs[i]) : inside(segs[i])).toBe(true);
+          }
+          const expected = segs
+            .map((s, i) => [s, i] as const)
+            .filter(([s]) => (anyExact ? exact(s) : inside(s)))
+            .map(([, i]) => i);
+          expect(got).toEqual(expected);
+        },
+      ),
+      { numRuns: 200 },
+    );
+  });
 });
