@@ -4,6 +4,20 @@ import { useState } from 'react';
 import { Check, FileText, Image, Loader2, Sparkles, X } from 'lucide-react';
 
 import ProvenanceValue from '@/components/onboarding/ProvenanceValue';
+import {
+  BudgetEditor,
+  SalesChannelsEditor,
+} from '@/components/onboarding/StructuredFieldEditors';
+import {
+  STRUCTURED_FIELDS,
+  emptyBudget,
+  parseBudget,
+  parseSalesChannels,
+  serializeBudget,
+  serializeSalesChannels,
+  type BudgetRange,
+  type SalesChannel,
+} from '@/lib/structured-fields';
 import type {
   FieldProvenanceRow,
   FieldClassification,
@@ -26,13 +40,51 @@ function humanFieldName(raw: string): string {
   return raw.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-function displayValue(value: unknown): string {
-  if (value === null || value === undefined) return '—';
+type EditorKind = 'budget' | 'channels' | 'json' | 'text';
+
+/** Which editor a field gets (#712). */
+export function editorKind(field: string): EditorKind {
+  if (field === 'marketing_budget_range') return 'budget';
+  if (field === 'sales_channels') return 'channels';
+  if (STRUCTURED_FIELDS.has(field)) return 'json';
+  return 'text';
+}
+
+/** The text box's starting content. */
+function editText(value: unknown): string {
+  if (value === null || value === undefined) return '';
   if (typeof value === 'string') return value;
   if (typeof value === 'number' || typeof value === 'boolean') {
     return String(value);
   }
   return JSON.stringify(value, null, 2);
+}
+
+/** A refused edit's reason, from `editProvenance`'s `API 400: {...}` error. */
+export function editErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const body = raw.replace(/^Error:\s*/, '').replace(/^API \d+:\s*/, '');
+  try {
+    const parsed = JSON.parse(body) as unknown;
+    const messages = collectMessages(
+      parsed && typeof parsed === 'object' && 'final_value' in parsed
+        ? (parsed as { final_value: unknown }).final_value
+        : parsed,
+    );
+    if (messages.length > 0) return messages.join(' ');
+  } catch {
+    /* not JSON: fall through */
+  }
+  return 'Could not save this value. Please check it and try again.';
+}
+
+function collectMessages(value: unknown): string[] {
+  if (typeof value === 'string') return [value];
+  if (Array.isArray(value)) return value.flatMap(collectMessages);
+  if (value && typeof value === 'object') {
+    return Object.values(value).flatMap(collectMessages);
+  }
+  return [];
 }
 
 interface ProvenanceCardProps {
@@ -50,7 +102,14 @@ export default function ProvenanceCard({
 }: ProvenanceCardProps) {
   const [editing, setEditing] = useState(false);
   const [editValue, setEditValue] = useState('');
+  const [budget, setBudget] = useState<BudgetRange>(emptyBudget);
+  const [channels, setChannels] = useState<SalesChannel[]>([]);
+  const [editError, setEditError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  // What the field holds now: the reviewer's value once there is one.
+  const currentValue = row.final_value ?? row.extracted_value;
+  const kind = editorKind(row.field_name);
 
   const hasSource = row.source_span !== null || row.source_media !== null;
   const confidencePct =
@@ -67,22 +126,57 @@ export default function ProvenanceCard({
   };
 
   const startEdit = () => {
-    setEditValue(displayValue(row.extracted_value));
+    setEditError(null);
+    if (kind === 'budget') setBudget(parseBudget(currentValue));
+    else if (kind === 'channels') setChannels(parseSalesChannels(currentValue));
+    else setEditValue(editText(currentValue));
     setEditing(true);
   };
 
   const cancelEdit = () => {
     setEditing(false);
     setEditValue('');
+    setEditError(null);
+  };
+
+  /** The value to send, or an error to show without sending (#712). */
+  const valueToSave = (): { value: unknown } | { error: string } => {
+    switch (kind) {
+      case 'budget': {
+        const value = serializeBudget(budget);
+        return value ? { value } : { error: 'Enter a minimum amount.' };
+      }
+      case 'channels':
+        // The wizard stores "none" as null, but an edit needs a list: [].
+        return { value: serializeSalesChannels(channels) ?? [] };
+      case 'json':
+        try {
+          return { value: JSON.parse(editValue) as unknown };
+        } catch {
+          return { error: 'Not valid JSON. Check brackets, quotes and commas.' };
+        }
+      default:
+        return { value: editValue };
+    }
   };
 
   const saveEdit = async () => {
     if (!onEdit) return;
+    const next = valueToSave();
+    if ('error' in next) {
+      setEditError(next.error);
+      return;
+    }
+    setEditError(null);
     setSaving(true);
     try {
-      await onEdit(row, editValue);
+      await onEdit(row, next.value);
       setEditing(false);
       setEditValue('');
+    } catch (err) {
+      // Refused (e.g. 400 from the shape check): keep the editor open with
+      // the reason beside the inputs, so nothing typed is lost.
+      setEditError(editErrorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -123,17 +217,36 @@ export default function ProvenanceCard({
         )}
       </div>
 
-      <ProvenanceValue field={row.field_name} value={row.extracted_value} />
+      <ProvenanceValue field={row.field_name} value={currentValue} />
 
       {editing && (
         <div className="mb-3 space-y-2">
-          <textarea
-            value={editValue}
-            onChange={(e) => setEditValue(e.target.value)}
-            className="w-full rounded border border-white/20 bg-white/5 px-3 py-2 text-sm text-white placeholder-brand-silver focus:border-brand-electric focus:outline-none"
-            rows={3}
-            aria-label={`Edit value for ${humanFieldName(row.field_name)}`}
-          />
+          {kind === 'budget' ? (
+            <BudgetEditor
+              value={budget}
+              onChange={setBudget}
+              label={`Edit value for ${humanFieldName(row.field_name)}`}
+            />
+          ) : kind === 'channels' ? (
+            <SalesChannelsEditor
+              value={channels}
+              onChange={setChannels}
+              label={`Edit value for ${humanFieldName(row.field_name)}`}
+            />
+          ) : (
+            <textarea
+              value={editValue}
+              onChange={(e) => setEditValue(e.target.value)}
+              className={`w-full rounded border border-white/20 bg-white/5 px-3 py-2 text-sm text-white placeholder-brand-silver focus:border-brand-electric focus:outline-none ${kind === 'json' ? 'font-mono' : ''}`}
+              rows={kind === 'json' ? 6 : 3}
+              aria-label={`Edit value for ${humanFieldName(row.field_name)}`}
+            />
+          )}
+          {editError && (
+            <p role="alert" className="text-xs text-red-400">
+              {editError}
+            </p>
+          )}
           <div className="flex gap-2">
             <button
               type="button"

@@ -156,12 +156,10 @@ export default function KeyFindingsReview({
   const handleEdit = useCallback(
     async (row: FieldProvenanceRow, finalValue: unknown) => {
       setActionError(null);
-      try {
-        await editProvenance(row.id, finalValue);
-        await refresh();
-      } catch (err) {
-        setActionError(String(err));
-      }
+      // A refused edit is shown by the card, beside its inputs (#712), so it
+      // is rethrown rather than reported in the page-level banner.
+      await editProvenance(row.id, finalValue);
+      await refresh();
     },
     [refresh],
   );

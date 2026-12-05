@@ -44,7 +44,7 @@ from rest_framework.permissions import AllowAny
 from brand_automator.validators import sanitize_filename
 from files.services import gcs_service
 from onboarding.models import BrandAsset, Company
-from onboarding.serializers import BrandAssetSerializer
+from onboarding.serializers import BrandAssetSerializer, validate_company_field
 from onboarding.services import get_pipeline_service
 from tenants.models import Tenant
 
@@ -1579,6 +1579,14 @@ class FieldProvenanceViewSet(
         payload = ProvenanceEditSerializer(data=request.data)
         payload.is_valid(raise_exception=True)
         final_value = payload.validated_data["final_value"]
+
+        # Same shape rules as the profile (#712): a string where the budget
+        # object belongs is refused here, before anything is written.
+        if row.model_name == "Company":
+            try:
+                validate_company_field(row.field_name, final_value)
+            except ValidationError as exc:
+                raise ValidationError({"final_value": exc.detail})
 
         extracted_text = _as_text(row.extracted_value)
         final_text = _as_text(final_value)

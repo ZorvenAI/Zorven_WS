@@ -1,0 +1,98 @@
+/**
+ * Shapes of the JSON-typed Company fields, as forms edit them (#712).
+ *
+ * Shared by wizard page 4 (AssetUploadForm) and the review card's editors, so
+ * the two surfaces parse and serialise a budget or a channel list the same
+ * way. The server-side rules these must satisfy live in
+ * `onboarding/serializers.py` (MarketingBudgetSerializer, SalesChannelSerializer).
+ */
+
+/** The seven `JSONField`s on Company; every other reviewable field is text. */
+export const STRUCTURED_FIELDS: ReadonlySet<string> = new Set([
+  'competitors',
+  'products_services',
+  'marketing_budget_range',
+  'digital_presence',
+  'customer_proof',
+  'sales_channels',
+  'audience_languages',
+]);
+
+export const CURRENCY_OPTIONS = ['INR', 'USD', 'EUR', 'GBP', 'AUD', 'CAD'] as const;
+
+/** Must match MarketingBudgetSerializer.PERIODS. The wizard used to offer
+ * "annually", which the server refuses. */
+export const PERIOD_OPTIONS = ['monthly', 'quarterly', 'annual'] as const;
+
+const PERIOD_LABELS: Record<string, string> = {
+  monthly: 'Monthly',
+  quarterly: 'Quarterly',
+  annual: 'Annual',
+};
+
+export function periodLabel(period: string): string {
+  return PERIOD_LABELS[period] ?? period;
+}
+
+/** A budget as a form holds it: amounts are the inputs' strings. */
+export interface BudgetRange {
+  currency: string;
+  min: string;
+  max: string;
+  period: string;
+}
+
+export interface SalesChannel {
+  channel: string;
+  notes: string;
+}
+
+export const emptyBudget = (): BudgetRange => ({
+  currency: 'INR',
+  min: '',
+  max: '',
+  period: 'monthly',
+});
+
+export function parseBudget(val: unknown): BudgetRange {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return emptyBudget();
+  const v = val as Record<string, unknown>;
+  return {
+    currency: String(v.currency || 'INR'),
+    min: v.min != null ? String(v.min) : '',
+    max: v.max != null ? String(v.max) : '',
+    period: String(v.period || 'monthly'),
+  };
+}
+
+/** `null` when there is no usable min — the form has no budget to save. */
+export function serializeBudget(b: BudgetRange): Record<string, unknown> | null {
+  const min = b.min.trim() ? Number(b.min) : null;
+  if (min == null || isNaN(min)) return null;
+  const obj: Record<string, unknown> = { currency: b.currency, min, period: b.period };
+  const max = b.max.trim() ? Number(b.max) : null;
+  if (max != null && !isNaN(max)) obj.max = max;
+  return obj;
+}
+
+export function parseSalesChannels(val: unknown): SalesChannel[] {
+  if (!Array.isArray(val)) return [];
+  return val
+    .filter((s): s is Record<string, unknown> => !!s && typeof s === 'object')
+    .map((s) => ({
+      channel: String(s.channel || ''),
+      notes: String(s.notes || ''),
+    }));
+}
+
+/** `null` for an empty list: the wizard stores "no channels" as null. */
+export function serializeSalesChannels(
+  items: SalesChannel[],
+): Array<Record<string, string>> | null {
+  if (items.length === 0) return null;
+  return items.map((s) => {
+    const obj: Record<string, string> = { channel: s.channel };
+    if (s.notes.trim()) obj.notes = s.notes.trim();
+    return obj;
+  });
+}
