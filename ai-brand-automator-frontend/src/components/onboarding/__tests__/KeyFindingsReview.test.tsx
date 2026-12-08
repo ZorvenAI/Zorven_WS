@@ -199,6 +199,31 @@ it('shows conflicts section above provenance groups (AC-4)', async () => {
   expect(conflictsIdx).toBeLessThan(keyIdx);
 });
 
+it('counts a dispute a later run skipped as open (#723)', async () => {
+  // The last run raised nothing new, but the row is still in CONFLICT.
+  setupMocks({ conflicts: [], open_conflicts: ['industry'] }, [
+    makeRow({ id: 99, field_name: 'industry', status: 'CONFLICT' }),
+    makeRow({ id: 100, field_name: 'company_name' }),
+  ]);
+  render(<KeyFindingsReview sessionId="sess-1" />);
+  await waitFor(() => {
+    expect(screen.getByTestId('conflicts-count')).toHaveTextContent('1');
+  });
+  expect(screen.getByText('Unresolved conflicts (1)')).toBeInTheDocument();
+});
+
+it('stops counting a conflict once it is resolved (#723)', async () => {
+  // The run raised a conflict, and the reviewer has since confirmed it.
+  setupMocks(
+    { conflicts: [{ field_name: 'industry', existing_status: 'CONFIRMED' }] },
+    [makeRow({ id: 99, field_name: 'industry', status: 'CONFIRMED' })],
+  );
+  render(<KeyFindingsReview sessionId="sess-1" />);
+  await waitFor(() => {
+    expect(screen.getByTestId('conflicts-count')).toHaveTextContent('0');
+  });
+});
+
 it('renders dropped_ungrounded count visibly (AC-1)', async () => {
   setupMocks({ dropped_ungrounded: 12 });
   render(<KeyFindingsReview sessionId="sess-1" />);
