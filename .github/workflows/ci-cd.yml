@@ -148,10 +148,22 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-    
+      # Same reason as backend-tests: property tests that make a review edit
+      # dispatch emit_golden_candidate through Celery, which needs a broker
+      # and result backend at redis://localhost:6379/0 (#729).
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     steps:
       - uses: actions/checkout@v3
-      
+
       - name: Set up Python
         uses: actions/setup-python@v4
         with:
@@ -163,13 +175,13 @@ jobs:
           cache-dependency-path: |
             ai-brand-automator/requirements.txt
             ai-brand-automator/requirements-dev.txt
-      
+
       - name: Install dependencies
         run: |
           cd ai-brand-automator
           pip install -r requirements.txt
           pip install -r requirements-dev.txt
-      
+
       - name: Run tests
         env:
           SECRET_KEY: test-secret-key-for-ci
