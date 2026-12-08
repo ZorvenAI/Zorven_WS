@@ -245,10 +245,13 @@ export default function KeyFindingsReview({
                 : summary.fields_written}
             </p>
           </div>
-          <div>
-            <p className="text-xs text-brand-silver">Conflicts</p>
-            <p className="text-lg font-semibold text-white">
-              {summary.conflicts.length}
+          {/* Counts the CONFLICT rows still open, not the last run's new
+              conflicts: a later run skips a dispute it already raised (#723),
+              and the submit is refused until every row is resolved. */}
+          <div title="Disputed values waiting for a reviewer's decision">
+            <p className="text-xs text-brand-silver">Open conflicts</p>
+            <p className="text-lg font-semibold text-white" data-testid="conflicts-count">
+              {conflictRows.length}
             </p>
           </div>
           <div title="Values considered but rejected because they lacked evidence">

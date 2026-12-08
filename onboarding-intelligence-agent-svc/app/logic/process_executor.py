@@ -408,6 +408,8 @@ class ProcessExecutor:
                 # Names only: the values are customer data.
                 "fields_rejected": rejected_fields,
                 "conflicts": conflict_summary,
+                # #723: disputes still waiting for a reviewer, names only.
+                "open_conflicts": extraction.open_conflicts(),
                 "dropped_ungrounded": extraction.dropped_ungrounded_total,
                 "steps_used": extraction.steps_used,
                 "generated": generated,

@@ -780,7 +780,12 @@ export interface ProcessSummary {
   fields_total?: number;
   key_count?: number;
   secondary_count?: number;
+  /** Conflicts this run raised. A dispute it found already open is not
+   *  repeated here; it's listed in `open_conflicts` (#723). */
   conflicts: ConflictSummaryItem[];
+  /** Fields still in CONFLICT after the run, names only (#723). Absent in
+   *  summaries written before #723. */
+  open_conflicts?: string[];
   dropped_ungrounded: number;
   coverage: Record<string, number>;
   coverage_satisfied?: boolean;
