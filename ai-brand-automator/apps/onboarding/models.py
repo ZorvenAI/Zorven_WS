@@ -757,6 +757,10 @@ class ProvenanceOrigin(models.TextChoices):
 #: Statuses a PROCESS re-run must never overwrite (PG-06).
 PROTECTED_STATUSES = (ProvenanceStatus.CONFIRMED, ProvenanceStatus.EDITED)
 
+# #725: how many competing values an open CONFLICT keeps. A field with more
+# distinct values across runs is better re-asked than compared.
+CONFLICT_CANDIDATE_LIMIT = 5
+
 
 class FieldProvenance(models.Model):
     """Where a written field value came from (Design §10.1, §5.3 OG-01).
@@ -802,6 +806,15 @@ class FieldProvenance(models.Model):
         null=True,
         blank=True,
         help_text="What a reviewer confirmed or edited it to; null until then",
+    )
+    # #725: while the row is CONFLICT, the values later evidence proposed
+    # instead, so the reviewer can see what the dispute is about. Each entry:
+    # value, confidence, classification, source_span, added_at. At most
+    # CONFLICT_CANDIDATE_LIMIT, newest last; replaced when a new dispute opens.
+    conflict_candidates = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="Competing values for an open CONFLICT, newest last",
     )
 
     classification = models.CharField(

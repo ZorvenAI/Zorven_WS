@@ -151,3 +151,50 @@ def test_settled_fields_are_never_written_and_disputes_never_re_raised(statuses,
     for c in conflicts:
         assert statuses[c["field_name"]] in ("CONFIRMED", "EDITED")
     assert len(writable) + len(skipped) == len(asked)
+
+
+# ── #725 · values for an open dispute go to the reviewer's candidates ─
+
+
+def _open_records(candidates, rows):
+    protected = FieldExtractor._build_protected_set(rows)
+    return FieldExtractor._open_conflict_records(candidates, protected)
+
+
+def test_open_dispute_value_becomes_a_conflict_record():
+    f = _candidate("name", "A new name")
+    [record] = _open_records([f], [_row("name", "CONFLICT")])
+    assert record == {
+        "model_name": "Company",
+        "field_name": "name",
+        "extracted_value": "A new name",
+        "confidence": 0.9,
+        "classification": "SECONDARY",
+        "source_span": f.evidence[0],
+        "status": "CONFLICT",
+    }
+
+
+@pytest.mark.parametrize("status", ["PENDING", "CONFIRMED", "EDITED"])
+def test_only_open_disputes_produce_candidate_records(status):
+    assert _open_records([_candidate("name")], [_row("name", status)]) == []
+
+
+def test_open_dispute_still_raises_no_escalation():
+    """The record goes to Django; no new conflict means no new escalation."""
+    _w, _s, conflicts = _check([_candidate("name")], [_row("name", "CONFLICT")])
+    assert conflicts == []
+
+
+def test_candidate_values_stay_out_of_the_summary_fields():
+    """Summary fields are names and counts only (AC-7)."""
+    rows = [_row("name", "CONFLICT")]
+    candidates = [_candidate("name", "secret value")]
+    _w, skipped, _c = _check(candidates, rows)
+    result = ExtractionResult(
+        fields_skipped=skipped,
+        open_conflict_records=_open_records(candidates, rows),
+    )
+    assert "secret value" not in repr(result.fields_skipped)
+    assert "secret value" not in repr(result.open_conflicts())
+    assert "secret value" not in repr(result.kept_fields())

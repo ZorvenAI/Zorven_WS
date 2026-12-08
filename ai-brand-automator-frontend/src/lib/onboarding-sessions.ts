@@ -727,6 +727,16 @@ export interface ProvenanceSourceSpan {
   t_end: number;
 }
 
+/** A value later evidence proposed instead of an open CONFLICT's current
+ *  one (#725). */
+export interface ConflictCandidate {
+  value: unknown;
+  confidence: number | null;
+  classification: FieldClassification | null;
+  source_span: ProvenanceSourceSpan | null;
+  added_at: string;
+}
+
 export type FieldClassification = 'KEY' | 'SECONDARY';
 
 export type ProvenanceStatus = 'PENDING' | 'CONFIRMED' | 'EDITED' | 'CONFLICT';
@@ -741,6 +751,9 @@ export interface FieldProvenanceRow {
   field_name: string;
   extracted_value: unknown;
   final_value: unknown;
+  /** Competing values while the row is CONFLICT. Absent from backends older
+   *  than #725; treat as []. */
+  conflict_candidates?: ConflictCandidate[];
   classification: FieldClassification;
   /** Absent from backends older than #709; treat as EXTRACTED. */
   origin?: ProvenanceOrigin;

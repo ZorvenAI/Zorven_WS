@@ -18,7 +18,9 @@ import {
   type BudgetRange,
   type SalesChannel,
 } from '@/lib/structured-fields';
+import { formatTime } from '@/lib/onboarding-sessions';
 import type {
+  ConflictCandidate,
   FieldProvenanceRow,
   FieldClassification,
   ProvenanceStatus,
@@ -123,9 +125,14 @@ export default function ProvenanceCard({
   const [channels, setChannels] = useState<SalesChannel[]>([]);
   const [editError, setEditError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [pickingIndex, setPickingIndex] = useState<number | null>(null);
+  const [pickError, setPickError] = useState<string | null>(null);
 
   // What the field holds now: the reviewer's value once there is one.
   const currentValue = row.final_value ?? row.extracted_value;
+  // #725: what the dispute is about. Only shown while it's open.
+  const candidates: ConflictCandidate[] =
+    row.status === 'CONFLICT' ? (row.conflict_candidates ?? []) : [];
   const kind = editorKind(row.field_name);
 
   const hasSource = row.source_span !== null || row.source_media !== null;
@@ -208,6 +215,21 @@ export default function ProvenanceCard({
     }
   };
 
+  // Picking a competing value is an edit to that value, so the shape checks,
+  // the KEY-field Admin rule and the profile write all apply (#725).
+  const pickCandidate = async (index: number) => {
+    if (!onEdit) return;
+    setPickError(null);
+    setPickingIndex(index);
+    try {
+      await onEdit(row, candidates[index].value);
+    } catch (err) {
+      setPickError(editErrorMessage(err));
+    } finally {
+      setPickingIndex(null);
+    }
+  };
+
   const canConfirm =
     onConfirm && (row.status === 'PENDING' || row.status === 'CONFLICT');
   const canEdit =
@@ -243,7 +265,55 @@ export default function ProvenanceCard({
         )}
       </div>
 
+      {candidates.length > 0 && (
+        <p className="mb-1 text-xs font-medium text-brand-silver">Current value</p>
+      )}
       <ProvenanceValue field={row.field_name} value={currentValue} />
+
+      {candidates.length > 0 && (
+        <div className="mb-3 space-y-2" data-testid="conflict-candidates">
+          {candidates.map((c, i) => {
+            const pct =
+              c.confidence != null ? Math.round(Number(c.confidence) * 100) : null;
+            const at =
+              c.source_span?.t_start != null ? formatTime(c.source_span.t_start) : null;
+            return (
+              <div
+                key={`${c.added_at}-${i}`}
+                className="rounded border border-red-500/30 bg-red-500/5 p-3"
+              >
+                <p className="mb-1 text-xs font-medium text-red-300">
+                  Competing value
+                  {pct != null && <span className="text-brand-silver"> · {pct}%</span>}
+                  {at && <span className="text-brand-silver"> · at {at}</span>}
+                </p>
+                <ProvenanceValue field={row.field_name} value={c.value} />
+                {onEdit && (
+                  <button
+                    type="button"
+                    onClick={() => pickCandidate(i)}
+                    disabled={pickingIndex !== null}
+                    className="inline-flex items-center gap-1 rounded bg-purple-500/20 px-3 py-1 text-xs text-purple-400 hover:bg-purple-500/30 disabled:opacity-50"
+                    aria-label={`Use competing value ${i + 1} for ${humanFieldName(row.field_name)}`}
+                  >
+                    {pickingIndex === i ? (
+                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+                    ) : (
+                      <Check className="h-3 w-3" aria-hidden />
+                    )}
+                    Use this value
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          {pickError && (
+            <p role="alert" className="text-xs text-red-400">
+              {pickError}
+            </p>
+          )}
+        </div>
+      )}
 
       {editing && (
         <div className="mb-3 space-y-2">

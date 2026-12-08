@@ -476,3 +476,95 @@ describe('editorKind', () => {
     expect(editorKind(field)).toBe(kind);
   });
 });
+
+describe('ProvenanceCard conflict candidates (#725)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const fc = require('fast-check') as typeof import('fast-check');
+
+  const candidate = (value: unknown, t_start = 75) => ({
+    value,
+    confidence: 0.82,
+    classification: 'KEY' as const,
+    source_span: { recording_id: '3', t_start, t_end: t_start + 4 },
+    added_at: '2026-12-08T10:00:00Z',
+  });
+
+  it('shows the current value and each competing value on a CONFLICT card', () => {
+    render(
+      <ProvenanceCard
+        row={row({
+          status: 'CONFLICT',
+          conflict_candidates: [candidate('A café for everyone'), candidate('The town square', 130)],
+        })}
+        onEdit={jest.fn()}
+      />,
+    );
+
+    expect(screen.getByText('Current value')).toBeInTheDocument();
+    expect(screen.getByText('To be the town’s living room')).toBeInTheDocument();
+    const list = screen.getByTestId('conflict-candidates');
+    expect(within(list).getAllByText(/Competing value/)).toHaveLength(2);
+    expect(within(list).getByText('A café for everyone')).toBeInTheDocument();
+    expect(within(list).getAllByText(/82%/, { selector: 'span' })).toHaveLength(2);
+    expect(within(list).getByText(/at 2:10/)).toBeInTheDocument();
+  });
+
+  it('hides candidates once the dispute is resolved', () => {
+    render(
+      <ProvenanceCard
+        row={row({ status: 'EDITED', conflict_candidates: [candidate('old challenger')] })}
+        onEdit={jest.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('conflict-candidates')).toBeNull();
+    expect(screen.queryByText('Current value')).toBeNull();
+  });
+
+  it('treats a row without the field as having no candidates', () => {
+    render(<ProvenanceCard row={row({ status: 'CONFLICT' })} onEdit={jest.fn()} />);
+    expect(screen.queryByTestId('conflict-candidates')).toBeNull();
+  });
+
+  it('"Use this value" sends that candidate through edit', async () => {
+    const onEdit = jest.fn().mockResolvedValue(undefined);
+    const r = row({
+      status: 'CONFLICT',
+      conflict_candidates: [candidate('first'), candidate('second')],
+    });
+    render(<ProvenanceCard row={r} onEdit={onEdit} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Use competing value 2/ }));
+    await waitFor(() => expect(onEdit).toHaveBeenCalledWith(r, 'second'));
+  });
+
+  it('shows why a picked value was refused', async () => {
+    const onEdit = jest
+      .fn()
+      .mockRejectedValue(new Error('API 400: {"final_value":["Enter a valid budget."]}'));
+    render(
+      <ProvenanceCard
+        row={row({ status: 'CONFLICT', conflict_candidates: [candidate('lots')] })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Use competing value 1/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Enter a valid budget.');
+  });
+
+  it('renders any JSON candidate value without throwing', () => {
+    fc.assert(
+      fc.property(fc.jsonValue(), (value) => {
+        const { unmount } = render(
+          <ProvenanceCard
+            row={row({ status: 'CONFLICT', conflict_candidates: [candidate(value)] })}
+            onEdit={jest.fn()}
+          />,
+        );
+        expect(screen.getByTestId('conflict-candidates')).toBeInTheDocument();
+        unmount();
+      }),
+      { numRuns: 50 },
+    );
+  });
+});

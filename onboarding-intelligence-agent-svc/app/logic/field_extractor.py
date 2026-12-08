@@ -69,6 +69,10 @@ class ExtractionResult:
     # Company fields already in CONFLICT before this run, whether or not
     # this run extracted them again (#723).
     disputed_before: list[str] = field(default_factory=list)
+    # #725: this run's values for fields already in CONFLICT, as CONFLICT
+    # bulk records, so Django can add them to the reviewer's candidates.
+    # They carry customer values: never put them in the run summary.
+    open_conflict_records: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
@@ -178,6 +182,9 @@ class FieldExtractor:
             page_result.dropped_ungrounded = dropped
             result.dropped_ungrounded_total += len(dropped)
 
+            result.open_conflict_records.extend(
+                self._open_conflict_records(page_result.fields, protected)
+            )
             writable, skipped, conflicts = self._check_protected(
                 page_result.fields, protected
             )
@@ -524,6 +531,35 @@ class FieldExtractor:
             )
 
         return writable, skipped, conflicts
+
+    @staticmethod
+    def _open_conflict_records(
+        candidates: list[ExtractedField],
+        protected: dict[str, dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Bulk records for values proposed for an already open CONFLICT (#725).
+
+        Sent with ``status: "CONFLICT"`` so Django adds each to the row's
+        candidates. No escalation is built for them: the dispute was already
+        escalated when it opened (#723).
+        """
+        records: list[dict[str, Any]] = []
+        for f in candidates:
+            existing = protected.get(f"Company.{f.field_name}")
+            if existing is None or existing.get("status") != "CONFLICT":
+                continue
+            records.append(
+                {
+                    "model_name": "Company",
+                    "field_name": f.field_name,
+                    "extracted_value": f.value,
+                    "confidence": f.confidence,
+                    "classification": f.classification,
+                    "source_span": f.evidence[0] if f.evidence else None,
+                    "status": "CONFLICT",
+                }
+            )
+        return records
 
     @staticmethod
     def _build_protected_set(
