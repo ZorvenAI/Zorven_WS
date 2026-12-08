@@ -23,6 +23,10 @@ from app.logic.field_types import FIELD_TYPE_HINTS, KEY_FIELDS, WIZARD_PAGES
 from app.logic.output_guardrails import redact_value, scan_for_foreign_tenant
 from app.providers.llm import LLMProvider, LLMUnavailable
 
+# PG-06: provenance statuses a run must never overwrite. CONFLICT is a
+# dispute waiting for a reviewer (#723).
+PROTECTED_STATUSES = frozenset({"CONFIRMED", "EDITED", "CONFLICT"})
+
 logger = get_logger(__name__)
 
 
@@ -81,6 +85,19 @@ class ExtractionResult:
         names |= {f["field_name"] for f in self.fields_skipped}
         names |= {c["field_name"] for c in self.conflicts}
         return [{"model_name": "Company", "field_name": n} for n in sorted(names)]
+
+    def open_conflicts(self) -> list[str]:
+        """Names of fields skipped because a dispute is still open (#723).
+
+        Names only: values are customer data and stay out of the summary.
+        """
+        return sorted(
+            {
+                f["field_name"]
+                for f in self.fields_skipped
+                if f.get("reason") == "conflict_open"
+            }
+        )
 
 
 class FieldExtractor:
@@ -440,7 +457,12 @@ class FieldExtractor:
         list[dict[str, Any]],
         list[dict[str, Any]],
     ]:
-        """PG-06: skip EDITED/CONFIRMED fields, report conflicts."""
+        """PG-06: skip EDITED/CONFIRMED/CONFLICT fields, report conflicts.
+
+        A field already in CONFLICT is waiting for a reviewer. It is skipped
+        as ``conflict_open`` and not raised again: re-raising would re-send
+        a CONFLICT record and another escalation on every run (#723).
+        """
         writable: list[ExtractedField] = []
         skipped: list[dict[str, Any]] = []
         conflicts: list[dict[str, Any]] = []
@@ -451,6 +473,17 @@ class FieldExtractor:
 
             if existing is None:
                 writable.append(f)
+                continue
+
+            if existing["status"] == "CONFLICT":
+                skipped.append(
+                    {
+                        "field_name": f.field_name,
+                        "reason": "conflict_open",
+                        "status": "CONFLICT",
+                    }
+                )
+                logger.info("pg06_conflict_open_skip", field=f.field_name)
                 continue
 
             conflicts.append(
@@ -485,11 +518,15 @@ class FieldExtractor:
     def _build_protected_set(
         existing_provenance: list[dict[str, Any]],
     ) -> dict[str, dict[str, Any]]:
-        """Build a lookup of protected provenance records."""
+        """Build a lookup of protected provenance records.
+
+        CONFLICT counts as protected: a dispute waiting for a reviewer must
+        not be overwritten by a later run (#723).
+        """
         protected: dict[str, dict[str, Any]] = {}
         for p in existing_provenance:
             status = p.get("status", "")
-            if status in ("CONFIRMED", "EDITED"):
+            if status in PROTECTED_STATUSES:
                 key = f"{p.get('model_name', '')}.{p.get('field_name', '')}"
                 protected[key] = p
         return protected

@@ -3828,7 +3828,8 @@ def create_provenance_bulk(request, pk):
     """``POST /api/v1/onboarding/internal/sessions/<pk>/provenance/bulk/``
 
     OIA bulk-creates FieldProvenance records. X-Service-Token auth.
-    Enforces PG-06: EDITED/CONFIRMED rows are never overwritten.
+    Enforces PG-06: EDITED/CONFIRMED rows are never overwritten, and an
+    open CONFLICT is never reset to PENDING (#723).
     """
     token = request.META.get("HTTP_X_SERVICE_TOKEN", "")
     expected = getattr(settings, "OIA_SERVICE_TOKEN", "") or decouple_config(
@@ -3877,6 +3878,19 @@ def create_provenance_bulk(request, pk):
                 model_name=model_name,
                 field_name=field_name,
             ).first()
+
+            if existing and existing.status == ProvenanceStatus.CONFLICT:
+                # #723: an open dispute waits for a reviewer. No record,
+                # whatever its status, resets it to PENDING or changes the
+                # values being compared.
+                skipped.append(
+                    {
+                        "field_name": field_name,
+                        "reason": "conflict_open",
+                        "status": existing.status,
+                    }
+                )
+                continue
 
             if existing and existing.status in PROTECTED_STATUSES:
                 incoming_status = record.get("status", "")
