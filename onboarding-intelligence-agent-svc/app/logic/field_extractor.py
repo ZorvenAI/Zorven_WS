@@ -69,6 +69,10 @@ class ExtractionResult:
     # Company fields already in CONFLICT before this run, whether or not
     # this run extracted them again (#723).
     disputed_before: list[str] = field(default_factory=list)
+    # #725: this run's values for fields already in CONFLICT, as CONFLICT
+    # bulk records, so Django can add them to the reviewer's candidates.
+    # They carry customer values: never put them in the run summary.
+    open_conflict_records: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
@@ -178,6 +182,9 @@ class FieldExtractor:
             page_result.dropped_ungrounded = dropped
             result.dropped_ungrounded_total += len(dropped)
 
+            result.open_conflict_records.extend(
+                self._open_conflict_records(page_result.fields, protected)
+            )
             writable, skipped, conflicts = self._check_protected(
                 page_result.fields, protected
             )
@@ -526,6 +533,39 @@ class FieldExtractor:
         return writable, skipped, conflicts
 
     @staticmethod
+    def _open_conflict_records(
+        candidates: list[ExtractedField],
+        protected: dict[str, dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Bulk records for values proposed for an already open CONFLICT (#725).
+
+        Sent with ``status: "CONFLICT"`` so Django adds each to the row's
+        candidates. No escalation is built for them: the dispute was already
+        escalated when it opened (#723).
+        """
+        records: list[dict[str, Any]] = []
+        for f in candidates:
+            existing = protected.get(f"Company.{f.field_name}")
+            if existing is None or existing.get("status") != "CONFLICT":
+                continue
+            records.append(
+                {
+                    "model_name": "Company",
+                    "field_name": f.field_name,
+                    "extracted_value": f.value,
+                    "confidence": f.confidence,
+                    "classification": f.classification,
+                    "source_span": f.evidence[0] if f.evidence else None,
+                    "status": "CONFLICT",
+                    # Only adds to a dispute that is still open. The run read
+                    # the row minutes ago; if a reviewer has closed it since,
+                    # Django skips this rather than reopening it.
+                    "candidate": True,
+                }
+            )
+        return records
+
+    @staticmethod
     def _build_protected_set(
         existing_provenance: list[dict[str, Any]],
     ) -> dict[str, dict[str, Any]]:
@@ -563,26 +603,48 @@ class FieldExtractor:
     def _apply_egress_redaction(
         result: "ExtractionResult", allowlist: list[str] | None = None
     ) -> None:
-        """OG-02: re-apply PII redaction on egress values."""
-        for entry in result.fields_written:
-            value = entry.get("value")
-            new_value, changed = redact_value(value, allowlist=allowlist)
-            if changed:
-                logger.info(
-                    "og02_egress_redaction",
-                    field=entry.get("field_name"),
-                )
-                entry["value"] = new_value
+        """OG-02: re-apply PII redaction on egress values.
+
+        Covers every value that leaves the service: fields written, the
+        challenger of a new conflict, and candidates for an open one (#725).
+        All three can reach ``Company`` through a review pick.
+        """
+        for entries, key in FieldExtractor._egress_values(result):
+            for entry in entries:
+                new_value, changed = redact_value(entry.get(key), allowlist=allowlist)
+                if changed:
+                    logger.info(
+                        "og02_egress_redaction",
+                        field=entry.get("field_name"),
+                    )
+                    entry[key] = new_value
+
+    @staticmethod
+    def _egress_values(
+        result: "ExtractionResult",
+    ) -> list[tuple[list[dict[str, Any]], str]]:
+        """Each list of outgoing entries, with the key that holds its value."""
+        return [
+            (result.fields_written, "value"),
+            (result.conflicts, "new_value"),
+            (result.open_conflict_records, "extracted_value"),
+        ]
 
     @staticmethod
     def _check_tenant_isolation(result: "ExtractionResult", tenant_id: str) -> None:
-        """OG-05: cross-tenant identifier in output → security BLOCK."""
+        """OG-05: cross-tenant identifier in any outgoing value → security BLOCK.
+
+        Scans the same values as OG-02 (see ``_egress_values``), so a
+        conflict challenger or candidate can't carry another tenant's id to
+        the review screen (#725).
+        """
         from app.logic.guardrails import Action, GuardrailViolation, Verdict
 
-        for entry in result.fields_written:
-            value = entry.get("value")
-            foreign = scan_for_foreign_tenant(value, tenant_id)
-            if foreign is not None:
+        for entries, key in FieldExtractor._egress_values(result):
+            for entry in entries:
+                foreign = scan_for_foreign_tenant(entry.get(key), tenant_id)
+                if foreign is None:
+                    continue
                 logger.error(
                     "og05_cross_tenant_block",
                     field=entry.get("field_name"),

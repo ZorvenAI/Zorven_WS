@@ -149,5 +149,118 @@ def test_settled_fields_are_never_written_and_disputes_never_re_raised(statuses,
     for f in writable:
         assert statuses.get(f.field_name) not in PROTECTED_STATUSES
     for c in conflicts:
-        assert statuses[c["field_name"]] in ("CONFIRMED", "EDITED")
+        # Each raised conflict is on the row it was raised against.
+        assert c["existing_status"] == statuses[c["field_name"]]
+        assert c["existing_status"] != "CONFLICT"
     assert len(writable) + len(skipped) == len(asked)
+
+
+# ── #725 · values for an open dispute go to the reviewer's candidates ─
+
+
+def _open_records(candidates, rows):
+    protected = FieldExtractor._build_protected_set(rows)
+    return FieldExtractor._open_conflict_records(candidates, protected)
+
+
+def test_open_dispute_value_becomes_a_conflict_record():
+    f = _candidate("name", "A new name")
+    [record] = _open_records([f], [_row("name", "CONFLICT")])
+    assert record == {
+        "model_name": "Company",
+        "field_name": "name",
+        "extracted_value": "A new name",
+        "confidence": 0.9,
+        "classification": "SECONDARY",
+        "source_span": f.evidence[0],
+        "status": "CONFLICT",
+        "candidate": True,
+    }
+
+
+@pytest.mark.parametrize("status", ["PENDING", "CONFIRMED", "EDITED"])
+def test_only_open_disputes_produce_candidate_records(status):
+    assert _open_records([_candidate("name")], [_row("name", status)]) == []
+
+
+def test_open_dispute_still_raises_no_escalation():
+    """The record goes to Django; no new conflict means no new escalation."""
+    _w, _s, conflicts = _check([_candidate("name")], [_row("name", "CONFLICT")])
+    assert conflicts == []
+
+
+def test_candidate_values_stay_out_of_the_summary_fields():
+    """Summary fields are names and counts only (AC-7)."""
+    rows = [_row("name", "CONFLICT")]
+    candidates = [_candidate("name", "secret value")]
+    _w, skipped, _c = _check(candidates, rows)
+    result = ExtractionResult(
+        fields_skipped=skipped,
+        open_conflict_records=_open_records(candidates, rows),
+    )
+    assert "secret value" not in repr(result.fields_skipped)
+    assert "secret value" not in repr(result.open_conflicts())
+    assert "secret value" not in repr(result.kept_fields())
+
+
+# ── #725 review · challengers and candidates pass OG-02 and OG-05 ──────
+
+_OWN_TENANT = "aaaaaaaa-1111-2222-3333-444444444444"
+_FOREIGN = "bbbbbbbb-5555-6666-7777-888888888888"
+
+
+def _egress_result(value: Any) -> ExtractionResult:
+    rows = [_row("name", "CONFLICT"), _row("mission_statement", "CONFIRMED")]
+    candidates = [_candidate("name", value), _candidate("mission_statement", value)]
+    _w, skipped, conflicts = _check(candidates, rows)
+    return ExtractionResult(
+        fields_skipped=skipped,
+        conflicts=conflicts,
+        open_conflict_records=_open_records(candidates, rows),
+    )
+
+
+def test_candidate_records_are_marked_as_candidates():
+    [record] = _open_records([_candidate("name")], [_row("name", "CONFLICT")])
+    assert record["candidate"] is True
+
+
+def test_egress_redaction_covers_challengers_and_candidates():
+    result = _egress_result("Write to jane.doe@example.com for orders")
+
+    FieldExtractor._apply_egress_redaction(result)
+
+    assert "jane.doe@example.com" not in repr(result.open_conflict_records)
+    assert "jane.doe@example.com" not in repr(
+        [c["new_value"] for c in result.conflicts]
+    )
+
+
+@pytest.mark.parametrize("where", ["candidate", "challenger"])
+def test_tenant_isolation_covers_challengers_and_candidates(where):
+    from app.logic.guardrails import GuardrailViolation
+
+    result = _egress_result("plain value")
+    entries, key = (
+        (result.open_conflict_records, "extracted_value")
+        if where == "candidate"
+        else (result.conflicts, "new_value")
+    )
+    entries[0][key] = f"Company ref: {_FOREIGN}"
+
+    with pytest.raises(GuardrailViolation) as exc:
+        FieldExtractor._check_tenant_isolation(result, _OWN_TENANT)
+    assert exc.value.verdict.rule_id == "OG-05"
+
+
+def test_tenant_isolation_passes_own_tenant_ids():
+    result = _egress_result(f"Company ref: {_OWN_TENANT}")
+    before = repr(result)
+
+    FieldExtractor._check_tenant_isolation(result, _OWN_TENANT)
+
+    # No block raised, and the scan changed nothing it checked.
+    assert repr(result) == before
+    assert result.open_conflict_records[0]["extracted_value"] == (
+        f"Company ref: {_OWN_TENANT}"
+    )

@@ -86,7 +86,9 @@ def _assert_untouched(row, value="disputed"):
 # ── AC-3 · the bulk endpoint never reopens a dispute ───────────────────
 
 
-@pytest.mark.parametrize("incoming", [None, "PENDING", "CONFLICT"])
+# A CONFLICT record for an open dispute adds a candidate instead (#725,
+# test_conflict_candidates.py); the row's status and values still hold.
+@pytest.mark.parametrize("incoming", [None, "PENDING"])
 def test_bulk_record_leaves_conflict_row(tenant, session, incoming):  # noqa: F811
     row = _conflict_row(tenant, session)
 
@@ -169,7 +171,9 @@ def test_no_record_sequence_reopens_a_conflict(tenant, session, runs):  # noqa: 
     try:
         for value, status in runs:
             _bulk(tenant, session, _record(value, status=status))
-        _assert_untouched(row)
+        row.refresh_from_db()
+        assert row.status == ProvenanceStatus.CONFLICT
+        assert row.extracted_value == "disputed"
     finally:
         FieldProvenance.objects.filter(session=session).delete()
 
@@ -199,7 +203,9 @@ def test_rerun_keeps_dispute_and_submit_blocks(tenant, session, admin):  # noqa:
         _record("third candidate", status="CONFLICT"),
     )
     _assert_untouched(row, "first run")
-    assert [s["reason"] for s in body["skipped"]] == ["conflict_open"] * 2
+    # The PENDING record is skipped; the CONFLICT one becomes a candidate.
+    assert [s["reason"] for s in body["skipped"]] == ["conflict_open"]
+    assert body["candidates_added"] == [FIELD]
 
     # 4. Submitting the review still refuses (AC-5).
     type(session).objects.filter(pk=session.pk).update(

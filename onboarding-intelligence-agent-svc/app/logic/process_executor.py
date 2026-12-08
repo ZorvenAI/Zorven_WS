@@ -380,6 +380,16 @@ class ProcessExecutor:
                         job_id=job_id,
                     )
 
+                # #725: values for disputes that were already open go to the
+                # reviewer's candidates. No escalation: it was sent when the
+                # dispute opened (#723).
+                if extraction.open_conflict_records and self._backend is not None:
+                    await self._backend.create_provenance_bulk(
+                        tenant_id=tenant.tenant_id,
+                        session_id=session_id,
+                        records=extraction.open_conflict_records,
+                    )
+
             conflict_summary = self._sanitise_conflicts(extraction.conflicts)
 
             # J-06: auto-generate brand strategy & identity

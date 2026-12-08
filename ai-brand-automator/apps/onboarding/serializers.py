@@ -234,6 +234,7 @@ class FieldProvenanceSerializer(serializers.ModelSerializer):
             "field_name",
             "extracted_value",
             "final_value",
+            "conflict_candidates",
             "classification",
             "origin",
             "confidence",
