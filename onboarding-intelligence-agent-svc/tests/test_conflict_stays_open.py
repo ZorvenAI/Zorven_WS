@@ -172,6 +172,7 @@ def test_open_dispute_value_becomes_a_conflict_record():
         "classification": "SECONDARY",
         "source_span": f.evidence[0],
         "status": "CONFLICT",
+        "candidate": True,
     }
 
 
@@ -198,3 +199,58 @@ def test_candidate_values_stay_out_of_the_summary_fields():
     assert "secret value" not in repr(result.fields_skipped)
     assert "secret value" not in repr(result.open_conflicts())
     assert "secret value" not in repr(result.kept_fields())
+
+
+# ── #725 review · challengers and candidates pass OG-02 and OG-05 ──────
+
+_OWN_TENANT = "aaaaaaaa-1111-2222-3333-444444444444"
+_FOREIGN = "bbbbbbbb-5555-6666-7777-888888888888"
+
+
+def _egress_result(value: Any) -> ExtractionResult:
+    rows = [_row("name", "CONFLICT"), _row("mission_statement", "CONFIRMED")]
+    candidates = [_candidate("name", value), _candidate("mission_statement", value)]
+    _w, skipped, conflicts = _check(candidates, rows)
+    return ExtractionResult(
+        fields_skipped=skipped,
+        conflicts=conflicts,
+        open_conflict_records=_open_records(candidates, rows),
+    )
+
+
+def test_candidate_records_are_marked_as_candidates():
+    [record] = _open_records([_candidate("name")], [_row("name", "CONFLICT")])
+    assert record["candidate"] is True
+
+
+def test_egress_redaction_covers_challengers_and_candidates():
+    result = _egress_result("Write to jane.doe@example.com for orders")
+
+    FieldExtractor._apply_egress_redaction(result)
+
+    assert "jane.doe@example.com" not in repr(result.open_conflict_records)
+    assert "jane.doe@example.com" not in repr(
+        [c["new_value"] for c in result.conflicts]
+    )
+
+
+@pytest.mark.parametrize("where", ["candidate", "challenger"])
+def test_tenant_isolation_covers_challengers_and_candidates(where):
+    from app.logic.guardrails import GuardrailViolation
+
+    result = _egress_result("plain value")
+    entries, key = (
+        (result.open_conflict_records, "extracted_value")
+        if where == "candidate"
+        else (result.conflicts, "new_value")
+    )
+    entries[0][key] = f"Company ref: {_FOREIGN}"
+
+    with pytest.raises(GuardrailViolation) as exc:
+        FieldExtractor._check_tenant_isolation(result, _OWN_TENANT)
+    assert exc.value.verdict.rule_id == "OG-05"
+
+
+def test_tenant_isolation_passes_own_tenant_ids():
+    result = _egress_result(f"Company ref: {_OWN_TENANT}")
+    FieldExtractor._check_tenant_isolation(result, _OWN_TENANT)

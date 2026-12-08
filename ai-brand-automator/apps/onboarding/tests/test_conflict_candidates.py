@@ -198,13 +198,16 @@ def test_candidates_are_read_only(tenant, session, admin):  # noqa: F811
     row = _reviewed_row(tenant, session)
     _bulk(tenant, session, _record("challenger"))
 
-    client_for(admin, tenant).post(
+    resp = client_for(admin, tenant).post(
         f"{PROVENANCE}{row.pk}/edit/",
         {"final_value": "mine", "conflict_candidates": [{"value": "forged"}]},
         format="json",
     )
 
-    assert _values(row) == ["challenger"]
+    # The edit resolves the dispute and clears the list; the client's own
+    # list is ignored, never stored.
+    assert resp.status_code == 200, resp.data
+    assert _values(row) == []
 
 
 def test_picking_a_candidate_resolves_and_writes_profile(
@@ -225,6 +228,69 @@ def test_picking_a_candidate_resolves_and_writes_profile(
     assert Company.objects.get(pk=session.company_id).mission_statement == (
         "challenger"
     )
+
+
+# ── review fixes · no dispute that isn't one ──────────────────────────
+
+
+def test_a_candidate_for_a_closed_dispute_does_not_reopen_it(
+    tenant, session, admin  # noqa: F811
+):
+    """OIA read the row as CONFLICT; the reviewer resolved it mid-run."""
+    row = _reviewed_row(tenant, session)
+    _bulk(tenant, session, _record("challenger"))
+    picked = client_for(admin, tenant).post(
+        f"{PROVENANCE}{row.pk}/edit/", {"final_value": "challenger"}, format="json"
+    )
+    assert picked.status_code == 200, picked.data
+
+    body = _bulk(tenant, session, {**_record("late value"), "candidate": True})
+
+    row.refresh_from_db()
+    assert row.status == ProvenanceStatus.EDITED
+    assert row.conflict_candidates == []
+    assert body["skipped"][0]["reason"] == "dispute_closed"
+    assert body["conflicts"] == []
+
+
+@pytest.mark.parametrize(
+    "reviewed, current",
+    [(ProvenanceStatus.CONFIRMED, "reviewed"), (ProvenanceStatus.EDITED, "mine")],
+)
+def test_a_challenger_equal_to_the_reviewed_value_opens_no_dispute(
+    tenant, session, reviewed, current  # noqa: F811
+):
+    row = _reviewed_row(tenant, session, reviewed)
+    if reviewed == ProvenanceStatus.EDITED:
+        FieldProvenance.objects.filter(pk=row.pk).update(final_value=current)
+
+    body = _bulk(tenant, session, _record(current))
+
+    row.refresh_from_db()
+    assert row.status == reviewed
+    assert row.conflict_candidates == []
+    assert body["skipped"][0]["reason"] == "same_as_reviewed"
+    assert body["conflicts"] == []
+
+
+@pytest.mark.parametrize("action", ["confirm", "edit"])
+def test_resolving_clears_the_candidates(tenant, session, admin, action):  # noqa: F811
+    row = _reviewed_row(tenant, session)
+    _bulk(tenant, session, _record("challenger"))
+    _bulk(tenant, session, _record("another"))
+
+    client = client_for(admin, tenant)
+    if action == "confirm":
+        resp = client.post(f"{PROVENANCE}{row.pk}/confirm/")
+    else:
+        resp = client.post(
+            f"{PROVENANCE}{row.pk}/edit/", {"final_value": "another"}, format="json"
+        )
+    assert resp.status_code == 200, resp.data
+
+    row.refresh_from_db()
+    assert row.conflict_candidates == []
+    assert resp.json()["conflict_candidates"] == []
 
 
 # ── migration · the column has a database default ─────────────────────

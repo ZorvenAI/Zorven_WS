@@ -552,6 +552,29 @@ describe('ProvenanceCard conflict candidates (#725)', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Enter a valid budget.');
   });
 
+  it('blocks other actions while a pick is in flight', async () => {
+    let finish: () => void = () => {};
+    const onEdit = jest.fn(
+      () => new Promise<void>((resolve) => { finish = resolve; }),
+    );
+    render(
+      <ProvenanceCard
+        row={row({ status: 'CONFLICT', conflict_candidates: [candidate('a'), candidate('b')] })}
+        onEdit={onEdit}
+        onConfirm={jest.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Use competing value 1/ }));
+
+    expect(screen.getByRole('button', { name: /Use competing value 2/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Confirm' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled();
+    finish();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm' })).toBeEnabled());
+    expect(onEdit).toHaveBeenCalledTimes(1);
+  });
+
   it('renders any JSON candidate value without throwing', () => {
     fc.assert(
       fc.property(fc.jsonValue(), (value) => {

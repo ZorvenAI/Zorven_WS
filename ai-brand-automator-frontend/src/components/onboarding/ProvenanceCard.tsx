@@ -134,6 +134,9 @@ export default function ProvenanceCard({
   const candidates: ConflictCandidate[] =
     row.status === 'CONFLICT' ? (row.conflict_candidates ?? []) : [];
   const kind = editorKind(row.field_name);
+  // One request per card at a time: a pick racing a Save or a Confirm would
+  // leave the result to whichever /edit/ arrived last (#725 review).
+  const busy = saving || pickingIndex !== null;
 
   const hasSource = row.source_span !== null || row.source_media !== null;
   const confidencePct =
@@ -292,7 +295,7 @@ export default function ProvenanceCard({
                   <button
                     type="button"
                     onClick={() => pickCandidate(i)}
-                    disabled={pickingIndex !== null}
+                    disabled={busy}
                     className="inline-flex items-center gap-1 rounded bg-purple-500/20 px-3 py-1 text-xs text-purple-400 hover:bg-purple-500/30 disabled:opacity-50"
                     aria-label={`Use competing value ${i + 1} for ${humanFieldName(row.field_name)}`}
                   >
@@ -347,7 +350,7 @@ export default function ProvenanceCard({
             <button
               type="button"
               onClick={saveEdit}
-              disabled={saving}
+              disabled={busy}
               className="inline-flex items-center gap-1 rounded bg-purple-500/20 px-3 py-1 text-xs text-purple-400 hover:bg-purple-500/30 disabled:opacity-50"
             >
               {saving ? (
@@ -360,7 +363,7 @@ export default function ProvenanceCard({
             <button
               type="button"
               onClick={cancelEdit}
-              disabled={saving}
+              disabled={busy}
               className="inline-flex items-center gap-1 rounded px-3 py-1 text-xs text-brand-silver hover:bg-white/10 disabled:opacity-50"
             >
               <X className="h-3 w-3" aria-hidden />
@@ -403,7 +406,7 @@ export default function ProvenanceCard({
           <button
             type="button"
             onClick={handleConfirm}
-            disabled={saving}
+            disabled={busy}
             className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-emerald-400 hover:bg-emerald-500/10 disabled:opacity-50"
           >
             {saving && (
@@ -417,7 +420,8 @@ export default function ProvenanceCard({
           <button
             type="button"
             onClick={startEdit}
-            className="rounded px-2 py-1 text-xs text-purple-400 hover:bg-purple-500/10"
+            disabled={busy}
+            className="rounded px-2 py-1 text-xs text-purple-400 hover:bg-purple-500/10 disabled:opacity-50"
           >
             Edit
           </button>

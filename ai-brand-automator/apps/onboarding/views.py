@@ -1553,7 +1553,17 @@ class FieldProvenanceViewSet(
         row.status = ProvenanceStatus.CONFIRMED
         row.reviewed_by = request.user if request.user.is_authenticated else None
         row.reviewed_at = timezone.now()
-        row.save(update_fields=["status", "reviewed_by", "reviewed_at", "updated_at"])
+        # #725: a resolved dispute keeps none of the rejected values.
+        row.conflict_candidates = []
+        row.save(
+            update_fields=[
+                "status",
+                "reviewed_by",
+                "reviewed_at",
+                "conflict_candidates",
+                "updated_at",
+            ]
+        )
 
         emit_provenance_reviewed(
             tenant_id=row.tenant_id,
@@ -1597,12 +1607,15 @@ class FieldProvenanceViewSet(
         row.status = ProvenanceStatus.EDITED
         row.reviewed_by = request.user if request.user.is_authenticated else None
         row.reviewed_at = timezone.now()
+        # #725: a resolved dispute keeps none of the rejected values.
+        row.conflict_candidates = []
         row.save(
             update_fields=[
                 "final_value",
                 "status",
                 "reviewed_by",
                 "reviewed_at",
+                "conflict_candidates",
                 "updated_at",
             ]
         )
@@ -3823,6 +3836,11 @@ def _patch_company_fields_locked(request, tenant, pk):
     )
 
 
+def _current_value(row):
+    """What the field holds now: the reviewer's value once there is one."""
+    return row.final_value if row.final_value is not None else row.extracted_value
+
+
 def _conflict_candidate(record) -> dict:
     """One competing value for an open CONFLICT, from a bulk record (#725)."""
     return {
@@ -3842,9 +3860,8 @@ def _add_conflict_candidate(row, candidate) -> bool:
     whether anything was added; the caller saves.
     """
     value = candidate["value"]
-    current = row.final_value if row.final_value is not None else row.extracted_value
     stored = row.conflict_candidates or []
-    if value == current or any(c.get("value") == value for c in stored):
+    if value == _current_value(row) or any(c.get("value") == value for c in stored):
         return False
     row.conflict_candidates = [*stored, candidate][-CONFLICT_CANDIDATE_LIMIT:]
     return True
@@ -3937,6 +3954,26 @@ def create_provenance_bulk(request, pk):
 
             if existing and existing.status in PROTECTED_STATUSES:
                 incoming_status = record.get("status", "")
+                if incoming_status == ProvenanceStatus.CONFLICT and (
+                    record.get("candidate")
+                    or record.get("extracted_value") == _current_value(existing)
+                ):
+                    # #725: a candidate for a dispute the reviewer has since
+                    # closed, or a "challenger" equal to the reviewed value,
+                    # is no dispute. Reopening would block the submit with
+                    # nothing to choose between.
+                    skipped.append(
+                        {
+                            "field_name": field_name,
+                            "reason": (
+                                "dispute_closed"
+                                if record.get("candidate")
+                                else "same_as_reviewed"
+                            ),
+                            "status": existing.status,
+                        }
+                    )
+                    continue
                 if incoming_status == ProvenanceStatus.CONFLICT:
                     # J-05: OIA explicitly signals a conflict — mark the
                     # existing record so K-02's review queue can find it.
