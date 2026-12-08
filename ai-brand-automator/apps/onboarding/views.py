@@ -3873,11 +3873,17 @@ def create_provenance_bulk(request, pk):
             if not field_name:
                 continue
 
-            existing = FieldProvenance.objects.filter(
-                session=session,
-                model_name=model_name,
-                field_name=field_name,
-            ).first()
+            # Lock the row: confirm/edit lock it too, so a review can't land
+            # between this read and the save below and be reverted to PENDING.
+            existing = (
+                FieldProvenance.objects.filter(
+                    session=session,
+                    model_name=model_name,
+                    field_name=field_name,
+                )
+                .select_for_update()
+                .first()
+            )
 
             if existing and existing.status == ProvenanceStatus.CONFLICT:
                 # #723: an open dispute waits for a reviewer. No record,
@@ -3898,12 +3904,13 @@ def create_provenance_bulk(request, pk):
                     # J-05: OIA explicitly signals a conflict — mark the
                     # existing record so K-02's review queue can find it.
                     # Values stay untouched (AC-3).
+                    reviewed_status = existing.status
                     existing.status = ProvenanceStatus.CONFLICT
                     existing.save(update_fields=["status", "updated_at"])
                     conflicts.append(
                         {
                             "field_name": field_name,
-                            "existing_status": existing.status,
+                            "existing_status": reviewed_status,
                             "existing_value": existing.extracted_value,
                             "new_value": record.get("extracted_value"),
                             "marked": True,

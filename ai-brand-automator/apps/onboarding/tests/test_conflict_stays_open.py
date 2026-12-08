@@ -124,6 +124,8 @@ def test_bulk_conflict_record_still_marks_reviewed_row(
     assert row.status == ProvenanceStatus.CONFLICT
     assert row.extracted_value == "reviewed"
     assert body["conflicts"][0]["marked"] is True
+    # The response reports what the row was before it was marked.
+    assert body["conflicts"][0]["existing_status"] == reviewed
 
 
 # ── AC-6 · resolving the dispute makes the field protected again ──────

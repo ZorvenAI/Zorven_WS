@@ -99,6 +99,29 @@ def test_open_conflicts_lists_names_only():
     assert result.open_conflicts() == ["name"]
 
 
+def test_open_conflicts_includes_disputes_this_run_did_not_extract():
+    """A dispute the transcript no longer mentions still blocks submit."""
+    result = ExtractionResult(disputed_before=["industry"])
+    assert result.open_conflicts() == ["industry"]
+
+
+async def test_extract_all_reports_disputes_even_without_evidence():
+    class _Settings:
+        EXTRACTION_MAX_STEPS = 1
+        EXTRACTION_RETRY_LIMIT = 0
+        EXTRACTION_TEMPERATURE = 0.0
+
+    extractor = FieldExtractor(llm=None, settings=_Settings())  # type: ignore[arg-type]
+    result = await extractor.extract_all(
+        evidence_blocks=[],
+        existing_provenance=[
+            _row("industry", "CONFLICT"),
+            _row("name", "CONFIRMED"),
+        ],
+    )
+    assert result.open_conflicts() == ["industry"]
+
+
 def test_open_conflict_still_counts_as_kept():
     """Stale-row cleanup must never treat an open dispute as unsupported."""
     _w, skipped, _c = _check([_candidate("name")], [_row("name", "CONFLICT")])

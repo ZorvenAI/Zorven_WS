@@ -66,6 +66,9 @@ class ExtractionResult:
     conflicts: list[dict[str, Any]] = field(default_factory=list)
     steps_used: int = 0
     dropped_ungrounded_total: int = 0
+    # Company fields already in CONFLICT before this run, whether or not
+    # this run extracted them again (#723).
+    disputed_before: list[str] = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
@@ -87,17 +90,20 @@ class ExtractionResult:
         return [{"model_name": "Company", "field_name": n} for n in sorted(names)]
 
     def open_conflicts(self) -> list[str]:
-        """Names of fields skipped because a dispute is still open (#723).
+        """Names of fields whose dispute is still open after this run (#723).
 
-        Names only: values are customer data and stay out of the summary.
+        Every field already in CONFLICT counts, not only those this run
+        extracted again: a field the transcript no longer mentions still
+        blocks the review submit. Names only: values are customer data and
+        stay out of the summary.
         """
-        return sorted(
-            {
-                f["field_name"]
-                for f in self.fields_skipped
-                if f.get("reason") == "conflict_open"
-            }
-        )
+        names = set(self.disputed_before)
+        names |= {
+            f["field_name"]
+            for f in self.fields_skipped
+            if f.get("reason") == "conflict_open"
+        }
+        return sorted(names)
 
 
 class FieldExtractor:
@@ -133,14 +139,19 @@ class FieldExtractor:
         Johnson Consulting" had its name reduced to "<PERSON> Consulting" in the
         profile built from its own meeting (#655).
         """
+        protected = self._build_protected_set(existing_provenance)
+        disputed_before = sorted(
+            key.split(".", 1)[1]
+            for key, row in protected.items()
+            if key.startswith("Company.") and row.get("status") == "CONFLICT"
+        )
+
         evidence_text = self._build_evidence_text(evidence_blocks)
         if not evidence_text.strip():
             logger.warning("extraction_no_evidence")
-            return ExtractionResult()
+            return ExtractionResult(disputed_before=disputed_before)
 
-        protected = self._build_protected_set(existing_provenance)
-
-        result = ExtractionResult()
+        result = ExtractionResult(disputed_before=disputed_before)
 
         for page_num in sorted(WIZARD_PAGES):
             page_label, page_fields = WIZARD_PAGES[page_num]
