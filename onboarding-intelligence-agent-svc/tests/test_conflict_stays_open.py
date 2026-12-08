@@ -149,7 +149,9 @@ def test_settled_fields_are_never_written_and_disputes_never_re_raised(statuses,
     for f in writable:
         assert statuses.get(f.field_name) not in PROTECTED_STATUSES
     for c in conflicts:
-        assert statuses[c["field_name"]] in ("CONFIRMED", "EDITED")
+        # Each raised conflict is on the row it was raised against.
+        assert c["existing_status"] == statuses[c["field_name"]]
+        assert c["existing_status"] != "CONFLICT"
     assert len(writable) + len(skipped) == len(asked)
 
 
@@ -253,4 +255,12 @@ def test_tenant_isolation_covers_challengers_and_candidates(where):
 
 def test_tenant_isolation_passes_own_tenant_ids():
     result = _egress_result(f"Company ref: {_OWN_TENANT}")
+    before = repr(result)
+
     FieldExtractor._check_tenant_isolation(result, _OWN_TENANT)
+
+    # No block raised, and the scan changed nothing it checked.
+    assert repr(result) == before
+    assert result.open_conflict_records[0]["extracted_value"] == (
+        f"Company ref: {_OWN_TENANT}"
+    )

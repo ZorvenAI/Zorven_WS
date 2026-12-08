@@ -171,7 +171,9 @@ def test_no_record_sequence_reopens_a_conflict(tenant, session, runs):  # noqa: 
     try:
         for value, status in runs:
             _bulk(tenant, session, _record(value, status=status))
-        _assert_untouched(row)
+        row.refresh_from_db()
+        assert row.status == ProvenanceStatus.CONFLICT
+        assert row.extracted_value == "disputed"
     finally:
         FieldProvenance.objects.filter(session=session).delete()
 
