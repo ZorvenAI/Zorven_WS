@@ -97,6 +97,22 @@ def _dedup_key(result: STTResult) -> tuple[float, str]:
     return (round(result.t_start, 1), result.text[:40].strip().lower())
 
 
+#: How far apart two streams may stamp the same words and still count as one
+#: line. Each stream's offset is the wall-clock arrival of its first chunk, so
+#: the outgoing and incoming streams of a rollover disagree by up to a chunk
+#: (~100 ms) plus Google's word-timing jitter. Measured against real STT v2,
+#: the copies landed 0.1 s apart — one rounding step, enough to miss an exact
+#: key (#731).
+DEDUP_WINDOW_S = 1.0
+
+
+def _is_duplicate(seen: set[tuple[float, str]], result: STTResult) -> bool:
+    """Whether a final repeats one already emitted, allowing for clock skew."""
+    t, text = _dedup_key(result)
+    steps = round(DEDUP_WINDOW_S * 10)
+    return any((round(t + k / 10, 1), text) in seen for k in range(-steps, steps + 1))
+
+
 # ── Google STT v2 ────────────────────────────────────────────────────
 
 
@@ -233,7 +249,12 @@ class GoogleSTTAdapter(STTAdapter):
         result_q: asyncio.Queue[STTResult | Exception | None] = asyncio.Queue()
         seen: set[tuple[float, str]] = set()
         current_feed: asyncio.Queue[bytes | None] = asyncio.Queue()
-        stream_start = time.monotonic()
+        # Two clocks. ``stream_start`` restarts with each Google stream and
+        # decides when to roll over. ``session_start`` never moves: each new
+        # stream's word offsets begin at zero, so it is stamped with how far
+        # into the meeting it began, not how long the previous stream ran
+        # (#731 — that was right for the second stream only).
+        session_start = stream_start = time.monotonic()
         last_result_at = time.monotonic()
         last_audio_fed_at = time.monotonic()
 
@@ -248,7 +269,8 @@ class GoogleSTTAdapter(STTAdapter):
 
         try:
             async for chunk in audio:
-                elapsed = time.monotonic() - stream_start
+                arrived = time.monotonic()
+                elapsed = arrived - stream_start
                 current_feed.put_nowait(chunk)
                 last_audio_fed_at = time.monotonic()
 
@@ -289,7 +311,7 @@ class GoogleSTTAdapter(STTAdapter):
                                 current_feed,
                                 result_q,
                                 config=config,
-                                offset_s=elapsed,
+                                offset_s=arrived - session_start,
                             )
                         )
                         stream_start = time.monotonic()
@@ -311,7 +333,7 @@ class GoogleSTTAdapter(STTAdapter):
                                 overlap_feed,
                                 result_q,
                                 config=config,
-                                offset_s=elapsed,
+                                offset_s=arrived - session_start,
                             )
                         )
                         logger.info(
@@ -329,7 +351,7 @@ class GoogleSTTAdapter(STTAdapter):
                                 overlap_feed,
                                 result_q,
                                 config=config,
-                                offset_s=elapsed,
+                                offset_s=arrived - session_start,
                             )
                         )
                         logger.info(
@@ -473,10 +495,9 @@ class GoogleSTTAdapter(STTAdapter):
             if isinstance(item, Exception):
                 raise item
             if item.is_final:
-                key = _dedup_key(item)
-                if key in seen:
+                if _is_duplicate(seen, item):
                     continue
-                seen.add(key)
+                seen.add(_dedup_key(item))
             yield item
 
     @staticmethod

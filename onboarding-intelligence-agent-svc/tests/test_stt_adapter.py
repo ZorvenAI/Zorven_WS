@@ -27,7 +27,9 @@ from app.providers.stt import (
     GoogleSTTAdapter,
     STTResult,
     STTUnavailable,
+    DEDUP_WINDOW_S,
     _dedup_key,
+    _is_duplicate,
 )
 
 pytestmark = pytest.mark.unit
@@ -205,6 +207,28 @@ def test_dedup_removes_duplicate_finals():
     assert len(kept) == 2
     assert kept[0].text == "We started."
     assert kept[1].text == "In 2016."
+
+
+def _final(text: str, t: float) -> STTResult:
+    return STTResult(text=text, is_final=True, t_start=t, t_end=t + 2, stability=1.0)
+
+
+def test_overlap_copy_a_tenth_apart_is_a_duplicate():
+    # Measured against real STT v2 (#731): the two streams of a rollover
+    # stamped the same sentence at 42.2 s and 42.3 s.
+    seen = {_dedup_key(_final("Who are your main competitors?", 42.2))}
+    assert _is_duplicate(seen, _final(" who are your main competitors?", 42.3))
+
+
+def test_same_words_further_apart_than_the_window_are_kept():
+    seen = {_dedup_key(_final("Yes.", 10.0))}
+    assert not _is_duplicate(seen, _final("Yes.", 10.0 + DEDUP_WINDOW_S + 0.1))
+    assert _is_duplicate(seen, _final("Yes.", 10.0 + DEDUP_WINDOW_S))
+
+
+def test_different_words_at_the_same_time_are_kept():
+    seen = {_dedup_key(_final("We started.", 5.0))}
+    assert not _is_duplicate(seen, _final("In 2016.", 5.0))
 
 
 def test_dedup_does_not_drop_partials():
