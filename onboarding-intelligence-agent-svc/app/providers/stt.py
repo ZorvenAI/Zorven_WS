@@ -35,6 +35,10 @@ logger = get_logger(__name__)
 DEPENDENCY = "stt"
 OVERLAP_S = 5.0
 
+#: Longest a dead WebM stream waits for a Cluster to restart on before the
+#: session falls back to a resync. MediaRecorder writes one every ~120 ms.
+JOIN_WAIT_S = 10.0
+
 
 class STTUnavailable(Exception):
     """Speech-to-text could not be performed. Carries the operator-facing reason."""
@@ -312,6 +316,7 @@ class GoogleSTTAdapter(STTAdapter):
         last_result_at = time.monotonic()
         last_audio_fed_at = time.monotonic()
         audio_bytes = 0  # LINEAR16 bytes fed so far
+        join_wait_since: float | None = None
 
         task = asyncio.create_task(
             self._stream_worker(current_feed, result_q, config=config, offset_s=0.0)
@@ -384,13 +389,25 @@ class GoogleSTTAdapter(STTAdapter):
                             )
                             current_feed, task = start_worker(*first)
                             stream_start = time.monotonic()
+                            join_wait_since = None
                             continue
-                        if webm is None or webm.init_segment is None:
+                        # No clean join point yet (between a recorder's
+                        # header and its first Cluster, or after junk). Wait
+                        # for one, but don't queue audio for the dead worker,
+                        # and don't wait for ever.
+                        current_feed = asyncio.Queue()
+                        if join_wait_since is None:
+                            join_wait_since = arrived
+                        if (
+                            webm is None
+                            or webm.init_segment is None
+                            or arrived - join_wait_since > JOIN_WAIT_S
+                        ):
                             raise STTUnavailable(
                                 "STT stream ended (time limit reached)",
                                 resync=True,
                             ) from exc
-                        continue  # mid-restart: join at the next Cluster
+                        continue
 
                     raise STTUnavailable(
                         "STT stream ended (time limit reached)",

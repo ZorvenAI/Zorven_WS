@@ -33,6 +33,13 @@ TIMECODE_ID = 0xE7
 #: has no successor to measure it by.
 TYPICAL_CLUSTER_S = 0.12
 
+#: Most bytes kept while waiting for the next Cluster. A real Cluster is
+#: 43 bytes to ~1 KB (120 ms of Opus); this is minutes of audio. A client
+#: that never sends a Cluster (broken or hostile) would otherwise grow the
+#: buffer for the whole meeting. Past it the tracker forgets the current
+#: Cluster, so nothing can join until a real one arrives.
+MAX_BUFFER = 1 << 20
+
 
 class _NeedMore(Exception):
     """Not enough bytes buffered yet to decide."""
@@ -99,6 +106,10 @@ class WebMClusterTracker:
         self.recorders = 0
         #: Clusters seen so far, across recorders.
         self.clusters = 0
+        #: Times the buffer hit MAX_BUFFER without a Cluster.
+        self.overflows = 0
+        self._partial = False  # current Cluster's start was dropped
+        self._unjoinable = False  # this recorder's header was dropped
 
     def feed(self, chunk: bytes) -> None:
         self._buf.extend(chunk)
@@ -115,6 +126,9 @@ class WebMClusterTracker:
                 self._restart(e)
                 continue
             if c < 0:
+                if len(self._buf) > MAX_BUFFER:
+                    self._overflow()
+                    return
                 # Keep the last 3 bytes searchable: an ID may be split.
                 self._scan = max(self._scan, len(self._buf) - 3)
                 return
@@ -127,18 +141,35 @@ class WebMClusterTracker:
                 self._scan = c + 1
                 continue
             if self._cluster_ms is None:
-                self.init_segment = bytes(self._buf[:c])
                 self.recorders += 1
+                if not self._unjoinable:
+                    self.init_segment = bytes(self._buf[:c])
             del self._buf[:c]
+            self._partial = False
             self._cluster_ms = tc
             self.clusters += 1
             self._scan = 4
+
+    def _overflow(self) -> None:
+        # Keep only what might be the start of a split ID. The current
+        # Cluster's bytes are gone, so a join now would start mid-Cluster:
+        # refuse joins until the next real Cluster, whose Timecode carries on
+        # the same recorder's clock. Before the first Cluster the header is
+        # gone too, so this recorder can never be joined.
+        if self._cluster_ms is None:
+            self._unjoinable = True
+        self._partial = True
+        del self._buf[:-3]
+        self._scan = 0
+        self.overflows += 1
 
     def _restart(self, at: int) -> None:
         assert self._cluster_ms is not None
         self._base_s += self._cluster_ms / 1000 + TYPICAL_CLUSTER_S
         del self._buf[:at]
         self._cluster_ms = None
+        self._partial = False
+        self._unjoinable = False
         self._scan = 4
 
     def join(self) -> tuple[bytes, float] | None:
@@ -148,7 +179,12 @@ class WebMClusterTracker:
         stream (or a restarted recorder) has delivered its first Cluster; the
         caller should then wait for the next chunk rather than join mid-way.
         """
-        if self._cluster_ms is None or self.init_segment is None:
+        if (
+            self._cluster_ms is None
+            or self.init_segment is None
+            or self._partial
+            or self._unjoinable
+        ):
             return None
         return self.init_segment + bytes(self._buf), self.media_s
 

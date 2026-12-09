@@ -18,6 +18,7 @@ from hypothesis import strategies as st
 from app.providers.webm import (
     CLUSTER_ID,
     EBML_ID,
+    MAX_BUFFER,
     TYPICAL_CLUSTER_S,
     WebMClusterTracker,
     cluster_timecode,
@@ -112,6 +113,42 @@ def test_a_restarted_recorder_continues_the_clock():
     assert all(b > a for a, b in zip(starts, starts[1:]))
     assert t.media_s == pytest.approx(19.92 + TYPICAL_CLUSTER_S + 19.92)
     assert t.init_segment == FIXTURE[:INIT_LEN]
+
+
+@pytest.mark.unit
+def test_a_stream_without_clusters_cannot_grow_the_buffer():
+    # A broken or hostile client sends bytes that never contain a Cluster.
+    t, _ = _feed(FIXTURE[:4000], [])
+    junk = b"\x00" * 65536
+    for _ in range(4 * MAX_BUFFER // len(junk)):
+        t.feed(junk)
+
+    assert len(t._buf) <= MAX_BUFFER + len(junk)
+    assert t.overflows >= 3
+    # The current Cluster's start is gone, so joining now would be mid-Cluster.
+    assert t.join() is None
+    before = t.media_s
+
+    # The next real Cluster restores joins, on the same recorder's clock.
+    nxt = FIXTURE.find(CLUSTER_ID, 4000)
+    t.feed(FIXTURE[nxt : nxt + 200])
+    joined = t.join()
+    assert joined is not None
+    assert joined[1] == pytest.approx(cluster_timecode(FIXTURE, nxt) / 1000)
+    assert joined[1] > before
+    assert joined[0][:INIT_LEN] == FIXTURE[:INIT_LEN]
+
+
+@pytest.mark.unit
+def test_junk_before_the_first_cluster_is_never_used_as_a_header():
+    t = WebMClusterTracker()
+    for _ in range(2 * MAX_BUFFER // 65536 + 1):
+        t.feed(b"\x00" * 65536)
+    t.feed(FIXTURE[INIT_LEN : INIT_LEN + 500])
+
+    assert t.clusters >= 1
+    assert t.init_segment is None
+    assert t.join() is None
 
 
 @pytest.mark.property
