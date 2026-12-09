@@ -1,0 +1,117 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>#665 audio-clock spike</title>
+<pre id="log"></pre>
+<script>
+/*
+ * Mirrors the production recorder (src/hooks/useMeetingRecorder.ts and
+ * RecorderControl.tsx) where it matters for timing:
+ *   - getUserMedia({audio: {sampleRate: 48000, channelCount: 1}})
+ *   - MediaRecorder(opus) started with TIMESLICE_MS = 20
+ *   - chunks pushed in ondataavailable, then sent from a later task through
+ *     blob.arrayBuffer().then(send): the unordered-microtask path #665 names.
+ *     A setTimeout(0) flush stands in for React's effect on chunkCount.
+ *
+ * Adds two measurement-only things:
+ *   - a u32 chunk index prefixed to each binary frame (the server strips it);
+ *   - an AudioWorklet that computes RMS per 20 ms block on the audio clock
+ *     (AudioContext frames) and reports onsets: the clock an energy gate
+ *     would decide on.
+ */
+const TIMESLICE_MS = 20;
+const log = (m) => (document.getElementById('log').textContent += m + '\n');
+
+const WORKLET = `
+class Rms extends AudioWorkletProcessor {
+  // Exactly 960-frame (20 ms) blocks, each stamped with its FIRST frame.
+  // Render quanta are 128 frames, so a block can end mid-quantum; the rest
+  // of that quantum starts the next block. (The runs in results/ predate
+  // this: 1024-frame blocks stamped at their end, so their onsets are up to
+  // 21.3 ms late.)
+  constructor() { super(); this.acc = 0; this.n = 0; this.blockStart = null; }
+  process(inputs) {
+    const ch = inputs[0][0];
+    if (!ch) return true;
+    for (let i = 0; i < ch.length; i++) {
+      if (this.n === 0) this.blockStart = currentFrame + i;
+      this.acc += ch[i] * ch[i];
+      if (++this.n === 960) {
+        this.port.postMessage({ frame: this.blockStart, rms: Math.sqrt(this.acc / 960) });
+        this.acc = 0; this.n = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('rms', Rms);`;
+
+window.runSpike = async (seconds, threshold) => {
+  const ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.binaryType = 'arraybuffer';
+  await new Promise((r) => (ws.onopen = r));
+
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { sampleRate: 48000, channelCount: 1 },
+  });
+  const ctx = new AudioContext({ sampleRate: 48000 });
+  if (ctx.state === 'suspended') await ctx.resume();
+  await ctx.audioWorklet.addModule(
+    URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' })),
+  );
+  const node = new AudioWorkletNode(ctx, 'rms');
+  ctx.createMediaStreamSource(stream).connect(node);
+
+  const onsets = [];
+  let quietBlocks = 0;
+  node.port.onmessage = ({ data }) => {
+    const t = data.frame / ctx.sampleRate;
+    if (data.rms > threshold) {
+      if (quietBlocks >= 25) onsets.push(t); // >= 500 ms (25 x 20 ms) of quiet first
+      quietBlocks = 0;
+    } else quietBlocks++;
+  };
+
+  const type = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus']
+    .find((t) => MediaRecorder.isTypeSupported(t));
+  const rec = new MediaRecorder(stream, { mimeType: type });
+  const pending = [];
+  const chunkCtx = [];
+  let idx = 0;
+  let flushScheduled = false;
+  const flush = () => {
+    flushScheduled = false;
+    while (pending.length) {
+      const { blob, i } = pending.shift();
+      blob.arrayBuffer().then((buf) => {
+        const out = new Uint8Array(4 + buf.byteLength);
+        new DataView(out.buffer).setUint32(0, i);
+        out.set(new Uint8Array(buf), 4);
+        ws.send(out);
+      });
+    }
+  };
+  rec.ondataavailable = (e) => {
+    if (!e.data || !e.data.size) return;
+    chunkCtx.push([idx, ctx.currentTime, performance.now(), e.data.size]);
+    pending.push({ blob: e.data, i: idx++ });
+    if (!flushScheduled) { flushScheduled = true; setTimeout(flush, 0); }
+  };
+
+  const startCtx = ctx.currentTime;
+  const startPerf = performance.now();
+  rec.start(TIMESLICE_MS);
+  log(`recording ${type} for ${seconds}s`);
+  await new Promise((r) => setTimeout(r, seconds * 1000));
+  await new Promise((r) => { rec.onstop = r; rec.stop(); });
+  await new Promise((r) => setTimeout(r, 500)); // let last sends drain
+
+  ws.send(JSON.stringify({
+    mimeType: type, startCtx, startPerf, chunks: chunkCtx, onsets,
+    ctxEnd: ctx.currentTime,
+  }));
+  await new Promise((r) => setTimeout(r, 200));
+  ws.close();
+  stream.getTracks().forEach((t) => t.stop());
+  return { chunks: idx, onsets: onsets.length };
+};
+</script>

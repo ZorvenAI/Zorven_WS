@@ -1,0 +1,306 @@
+{
+ "rate": 48000,
+ "duration_s": 240.0,
+ "markers": [
+  {
+   "n": 1,
+   "speaker": 1,
+   "onset_s": 2.01
+  },
+  {
+   "n": 2,
+   "speaker": 0,
+   "onset_s": 6.0
+  },
+  {
+   "n": 3,
+   "speaker": 1,
+   "onset_s": 10.01
+  },
+  {
+   "n": 4,
+   "speaker": 0,
+   "onset_s": 14.0
+  },
+  {
+   "n": 5,
+   "speaker": 1,
+   "onset_s": 18.01
+  },
+  {
+   "n": 6,
+   "speaker": 0,
+   "onset_s": 22.0
+  },
+  {
+   "n": 7,
+   "speaker": 1,
+   "onset_s": 26.01
+  },
+  {
+   "n": 8,
+   "speaker": 0,
+   "onset_s": 30.0
+  },
+  {
+   "n": 9,
+   "speaker": 1,
+   "onset_s": 34.01
+  },
+  {
+   "n": 10,
+   "speaker": 0,
+   "onset_s": 38.0
+  },
+  {
+   "n": 11,
+   "speaker": 1,
+   "onset_s": 42.01
+  },
+  {
+   "n": 12,
+   "speaker": 0,
+   "onset_s": 46.0
+  },
+  {
+   "n": 13,
+   "speaker": 1,
+   "onset_s": 50.01
+  },
+  {
+   "n": 14,
+   "speaker": 0,
+   "onset_s": 54.0
+  },
+  {
+   "n": 15,
+   "speaker": 1,
+   "onset_s": 58.01
+  },
+  {
+   "n": 16,
+   "speaker": 0,
+   "onset_s": 62.0
+  },
+  {
+   "n": 17,
+   "speaker": 1,
+   "onset_s": 66.01
+  },
+  {
+   "n": 18,
+   "speaker": 0,
+   "onset_s": 70.0
+  },
+  {
+   "n": 19,
+   "speaker": 1,
+   "onset_s": 74.01
+  },
+  {
+   "n": 20,
+   "speaker": 0,
+   "onset_s": 78.0
+  },
+  {
+   "n": 21,
+   "speaker": 1,
+   "onset_s": 82.01
+  },
+  {
+   "n": 22,
+   "speaker": 0,
+   "onset_s": 86.0
+  },
+  {
+   "n": 23,
+   "speaker": 1,
+   "onset_s": 90.01
+  },
+  {
+   "n": 24,
+   "speaker": 0,
+   "onset_s": 94.0
+  },
+  {
+   "n": 25,
+   "speaker": 1,
+   "onset_s": 98.01
+  },
+  {
+   "n": 26,
+   "speaker": 0,
+   "onset_s": 102.0
+  },
+  {
+   "n": 27,
+   "speaker": 1,
+   "onset_s": 106.01
+  },
+  {
+   "n": 28,
+   "speaker": 0,
+   "onset_s": 110.0
+  },
+  {
+   "n": 29,
+   "speaker": 1,
+   "onset_s": 114.01
+  },
+  {
+   "n": 30,
+   "speaker": 0,
+   "onset_s": 118.0
+  },
+  {
+   "n": 31,
+   "speaker": 1,
+   "onset_s": 122.01
+  },
+  {
+   "n": 32,
+   "speaker": 0,
+   "onset_s": 126.0
+  },
+  {
+   "n": 33,
+   "speaker": 1,
+   "onset_s": 130.01
+  },
+  {
+   "n": 34,
+   "speaker": 0,
+   "onset_s": 134.0
+  },
+  {
+   "n": 35,
+   "speaker": 1,
+   "onset_s": 138.01
+  },
+  {
+   "n": 36,
+   "speaker": 0,
+   "onset_s": 142.0
+  },
+  {
+   "n": 37,
+   "speaker": 1,
+   "onset_s": 146.01
+  },
+  {
+   "n": 38,
+   "speaker": 0,
+   "onset_s": 150.0
+  },
+  {
+   "n": 39,
+   "speaker": 1,
+   "onset_s": 154.01
+  },
+  {
+   "n": 40,
+   "speaker": 0,
+   "onset_s": 158.0
+  },
+  {
+   "n": 41,
+   "speaker": 1,
+   "onset_s": 162.01
+  },
+  {
+   "n": 42,
+   "speaker": 0,
+   "onset_s": 166.0
+  },
+  {
+   "n": 43,
+   "speaker": 1,
+   "onset_s": 170.01
+  },
+  {
+   "n": 44,
+   "speaker": 0,
+   "onset_s": 174.0
+  },
+  {
+   "n": 45,
+   "speaker": 1,
+   "onset_s": 178.01
+  },
+  {
+   "n": 46,
+   "speaker": 0,
+   "onset_s": 182.0
+  },
+  {
+   "n": 47,
+   "speaker": 1,
+   "onset_s": 186.01
+  },
+  {
+   "n": 48,
+   "speaker": 0,
+   "onset_s": 190.0
+  },
+  {
+   "n": 49,
+   "speaker": 1,
+   "onset_s": 194.01
+  },
+  {
+   "n": 50,
+   "speaker": 0,
+   "onset_s": 198.0
+  },
+  {
+   "n": 51,
+   "speaker": 1,
+   "onset_s": 202.01
+  },
+  {
+   "n": 52,
+   "speaker": 0,
+   "onset_s": 206.0
+  },
+  {
+   "n": 53,
+   "speaker": 1,
+   "onset_s": 210.01
+  },
+  {
+   "n": 54,
+   "speaker": 0,
+   "onset_s": 214.0
+  },
+  {
+   "n": 55,
+   "speaker": 1,
+   "onset_s": 218.01
+  },
+  {
+   "n": 56,
+   "speaker": 0,
+   "onset_s": 222.0
+  },
+  {
+   "n": 57,
+   "speaker": 1,
+   "onset_s": 226.01
+  },
+  {
+   "n": 58,
+   "speaker": 0,
+   "onset_s": 230.0
+  },
+  {
+   "n": 59,
+   "speaker": 1,
+   "onset_s": 234.01
+  },
+  {
+   "n": 60,
+   "speaker": 0,
+   "onset_s": 238.0
+  }
+ ]
+}

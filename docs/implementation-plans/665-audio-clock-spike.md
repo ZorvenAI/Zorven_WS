@@ -1,6 +1,6 @@
 # Implementation Plan: Settle the audio clock before O-09's energy gate (#665)
 
-**Status:** Approved (2026-12-08) <!-- Draft | Pending Review | Approved | Rejected -->
+**Status:** Approved (2026-12-08); Part A done (#731, PR #732); Part B done (spike PR) <!-- Draft | Pending Review | Approved | Rejected -->
 **Date:** 2026-12-08
 **Target Environment:** Spike: local machine plus the real Google STT v2 API (project `zorven-503517`). The fix in Part A ships to `oia` on Cloud Run.
 
