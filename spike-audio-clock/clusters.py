@@ -1,8 +1,11 @@
 """List the Clusters in a MediaRecorder WebM stream, with their audio time.
 
-Walks the EBML structure properly (Segment children, then each Cluster's
-Timecode) instead of byte-searching for the Cluster ID, which can straddle a
-chunk boundary. Maps each Cluster's byte position back to the chunk that
+Walks the EBML structure (Segment children, then each Cluster's Timecode)
+over the whole reassembled stream, so a Cluster ID straddling a chunk
+boundary is still found. MediaRecorder writes Clusters of unknown size, whose
+end is only the next Cluster; that one is found by searching for the ID, and a
+match counts only if a Timecode element immediately follows it, so Opus
+payload bytes that happen to spell the ID are not taken for a Cluster. Maps each Cluster's byte position back to the chunk that
 carried it, using ``chunk_offsets`` from ``server.py``.
 
     python clusters.py out/runs/short30-5.webm out/runs/run-short30-5.json
@@ -31,6 +34,20 @@ def _vint(b: bytes, i: int, keep_marker: bool) -> tuple[int, int]:
     return (-1 if unknown else v), i + n
 
 
+def _next_cluster(data: bytes, start: int) -> int:
+    i = data.find(CLUSTER_ID, start)
+    while i != -1:
+        try:
+            _, j = _vint(data, i + 4, False)  # Cluster size
+            tc_id, _ = _vint(data, j, True)
+        except IndexError:
+            break
+        if tc_id == TIMECODE:
+            return i
+        i = data.find(CLUSTER_ID, i + 1)
+    return len(data)
+
+
 def clusters(data: bytes) -> list[tuple[int, int]]:
     """(byte offset, timecode ms) for every Cluster."""
     out = []
@@ -49,9 +66,8 @@ def clusters(data: bytes) -> list[tuple[int, int]]:
             )
             out.append((i, tc))
             if size == -1:
-                # Unknown size: its end is the next Cluster.
-                nxt = data.find(CLUSTER_ID, c + tc_size)
-                i = nxt if nxt != -1 else len(data)
+                # Unknown size: its end is the next real Cluster.
+                i = _next_cluster(data, c + tc_size)
                 continue
         if size == -1:
             break

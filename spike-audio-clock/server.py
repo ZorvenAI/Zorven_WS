@@ -40,6 +40,20 @@ async def _audio(q: asyncio.Queue[bytes | None]) -> AsyncIterator[bytes]:
         yield chunk
 
 
+async def _receive(ws, audio_q, arrivals, offsets, raw, record) -> None:  # type: ignore[no-untyped-def]
+    t0 = record["t0"]
+    async for msg in ws:
+        if isinstance(msg, bytes):
+            idx = int.from_bytes(msg[:4], "big")
+            arrivals.append((idx, time.monotonic() - t0))
+            offsets.append((idx, len(raw)))
+            raw.extend(msg[4:])
+            await audio_q.put(msg[4:])
+        else:
+            record["browser"] = json.loads(msg)
+            return
+
+
 async def run(args: argparse.Namespace) -> None:
     page = (HERE / "page.html").read_bytes()
     done = asyncio.Event()
@@ -58,7 +72,7 @@ async def run(args: argparse.Namespace) -> None:
         finals: list[dict] = []
         raw = bytearray()
         offsets: list[tuple[int, int]] = []
-        t0 = time.monotonic()
+        t0 = record["t0"] = time.monotonic()
         adapter = GoogleSTTAdapter(project=PROJECT, stream_limit_s=args.stream_limit)
 
         async def consume() -> None:
@@ -77,32 +91,26 @@ async def run(args: argparse.Namespace) -> None:
                     print(f"{r.t_start:8.2f} {r.text!r}", flush=True)
 
         stt = asyncio.create_task(consume())
-        async for msg in ws:
-            if isinstance(msg, bytes):
-                idx = int.from_bytes(msg[:4], "big")
-                arrivals.append((idx, time.monotonic() - t0))
-                offsets.append((idx, len(raw)))
-                raw.extend(msg[4:])
-                await audio_q.put(msg[4:])
-            else:
-                record["browser"] = json.loads(msg)
-                break
-        await audio_q.put(None)
         try:
-            await asyncio.wait_for(stt, timeout=60)
-        except asyncio.TimeoutError:
-            stt.cancel()
-        record["arrivals"] = arrivals
-        record["finals"] = finals
-        # Byte offset of each chunk in the stream, so analyze.py can map
-        # every Cluster in the saved WebM back to a chunk and an audio time.
-        record["chunk_offsets"] = offsets
-        (args.out / f"{args.label}.webm").write_bytes(raw)
-        args.out.mkdir(parents=True, exist_ok=True)
-        out = args.out / f"run-{args.label}.json"
-        out.write_text(json.dumps(record))
-        print(f"wrote {out}: {len(arrivals)} chunks, {len(finals)} finals")
-        done.set()
+            await _receive(ws, audio_q, arrivals, offsets, raw, record)
+        finally:
+            await audio_q.put(None)
+            try:
+                await asyncio.wait_for(stt, timeout=60)
+            except Exception as exc:  # a Google error must not lose the run
+                record["stt_error"] = f"{type(exc).__name__}: {exc}"
+                stt.cancel()
+            record["arrivals"] = arrivals
+            record["finals"] = finals
+            # Byte offset of each chunk in the stream, so the analysis can map
+            # every Cluster in the saved WebM back to a chunk and audio time.
+            record["chunk_offsets"] = offsets
+            args.out.mkdir(parents=True, exist_ok=True)
+            (args.out / f"{args.label}.webm").write_bytes(raw)
+            out = args.out / f"run-{args.label}.json"
+            out.write_text(json.dumps(record))
+            print(f"wrote {out}: {len(arrivals)} chunks, {len(finals)} finals")
+            done.set()
 
     async with websockets.serve(
         handler, "localhost", args.port, process_request=http, max_size=None

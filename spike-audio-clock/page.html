@@ -23,15 +23,22 @@ const log = (m) => (document.getElementById('log').textContent += m + '\n');
 
 const WORKLET = `
 class Rms extends AudioWorkletProcessor {
-  constructor() { super(); this.acc = 0; this.n = 0; this.start = null; }
+  // Exactly 960-frame (20 ms) blocks, each stamped with its FIRST frame.
+  // Render quanta are 128 frames, so a block can end mid-quantum; the rest
+  // of that quantum starts the next block. (The runs in results/ predate
+  // this: 1024-frame blocks stamped at their end, so their onsets are up to
+  // 21.3 ms late.)
+  constructor() { super(); this.acc = 0; this.n = 0; this.blockStart = null; }
   process(inputs) {
     const ch = inputs[0][0];
     if (!ch) return true;
-    if (this.start === null) this.start = currentFrame;
-    for (let i = 0; i < ch.length; i++) { this.acc += ch[i] * ch[i]; this.n++; }
-    if (this.n >= 960) {
-      this.port.postMessage({ frame: currentFrame + ch.length, rms: Math.sqrt(this.acc / this.n) });
-      this.acc = 0; this.n = 0;
+    for (let i = 0; i < ch.length; i++) {
+      if (this.n === 0) this.blockStart = currentFrame + i;
+      this.acc += ch[i] * ch[i];
+      if (++this.n === 960) {
+        this.port.postMessage({ frame: this.blockStart, rms: Math.sqrt(this.acc / 960) });
+        this.acc = 0; this.n = 0;
+      }
     }
     return true;
   }
@@ -59,7 +66,7 @@ window.runSpike = async (seconds, threshold) => {
   node.port.onmessage = ({ data }) => {
     const t = data.frame / ctx.sampleRate;
     if (data.rms > threshold) {
-      if (quietBlocks >= 25) onsets.push(t); // >= 500 ms of quiet first
+      if (quietBlocks >= 25) onsets.push(t); // >= 500 ms (25 x 20 ms) of quiet first
       quietBlocks = 0;
     } else quietBlocks++;
   };

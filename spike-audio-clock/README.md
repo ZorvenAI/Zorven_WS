@@ -17,7 +17,7 @@ logs every clock along the way.
 | `run_all.sh` | One 13-min run at `stream_limit_s=280` and N 4-min runs at 30 s |
 | `analyze.py` | Per-marker comparison of the audio clock, chunk counter, arrival time and Google `t_start` |
 | `clusters.py` | Walks the WebM EBML structure: where the Clusters are, and their timecodes |
-| `experiments/` | Start fresh STT streams at chosen byte positions (mid-Cluster vs Cluster-aligned joins) |
+| `experiments/join_alignment.py` | Chunk-boundary vs Cluster-aligned stream joins, scored against one control stream |
 | `channels.html` | D-2: multi-channel check for a real interface, run by hand |
 | `results/` | The reports the note quotes. Raw audio and runs go to `out/` (ignored) |
 

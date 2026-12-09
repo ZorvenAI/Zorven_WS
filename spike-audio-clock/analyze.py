@@ -89,8 +89,18 @@ def analyze(script: dict, run: dict) -> dict:
 
     onsets = [t - start for t in br["onsets"]]
     truth = script["markers"]
-    # One constant from the first marker, then nearest-neighbour matching.
-    shift = onsets[0] - truth[0]["onset_s"]
+    # The constant between WAV time and recording time. Don't assume the first
+    # onset is marker 1 (the worklet can miss it if playback started first):
+    # try each early onset against each early marker, keep the shift that
+    # lines up the most onsets.
+    def _fit(sh: float) -> int:
+        return sum(
+            1 for m in truth if any(abs(o - m["onset_s"] - sh) < 0.1 for o in onsets)
+        )
+
+    shift = max(
+        (o - m["onset_s"] for o in onsets[:4] for m in truth[:4]), key=_fit
+    )
     rows = []
     # A number can be misheard as another marker's ("69" -> "169"), so among
     # finals naming a marker take the one nearest that marker in time.
@@ -121,7 +131,8 @@ def analyze(script: dict, run: dict) -> dict:
             }
         )
 
-    # Re-fit the constant on all matched markers (median B-T) for the report.
+    # Re-fit the constant on all matched markers (median B-T). This makes the
+    # B-T *mean* zero by construction; only its spread and drift are evidence.
     shift_fit = st.median(r["B"] - r["T"] for r in rows) if rows else 0.0
     for r in rows:
         r["T"] += shift_fit
@@ -153,7 +164,49 @@ def analyze(script: dict, run: dict) -> dict:
         },
         "rows": rows,
     }
+    report["per_stream"] = _per_stream(rows, run.get("stream_offsets", []))
+    # Arrival after start-up: drop markers in the first 10 s of audio, where
+    # the first second of chunks arrives as one burst.
+    late = [r["A"] - r["B"] for r in rows if r["B"] > 10.0]
+    if late:
+        med = st.median(late)
+        report["arrival_after_startup"] = {
+            "n": len(late),
+            "sd_s": st.pstdev(late),
+            "range_s": max(late) - min(late),
+            "max_abs_dev_s": max(abs(x - med) for x in late),
+        }
     return report
+
+
+def _per_stream(rows: list[dict], offsets: list[float]) -> dict:
+    """Google's error per STT stream, and what is left within each stream.
+
+    A stream is identified by its ``offset_s`` from the adapter's log: a word
+    belongs to the last stream that opened at or before its t_start. Within a
+    stream the constant (the stream's own offset error) is removed by
+    subtracting that stream's median G-B; the residual is what attribution
+    against a 300 ms hold has to live with once offsets come from the audio.
+    """
+    if not offsets:
+        return {}
+    by: dict[int, list[float]] = {}
+    for r in rows:
+        k = max(i for i, o in enumerate(offsets) if o <= r["G"] + 0.5)
+        by.setdefault(k, []).append(r["G"] - r["B"])
+    medians = {k: st.median(v) for k, v in sorted(by.items())}
+    resid = [e - medians[k] for k, v in by.items() for e in v]
+    a = sorted(abs(x) for x in resid)
+    return {
+        "median_g_minus_b_s": [round(m, 2) for m in medians.values()],
+        "residual": {
+            "n": len(resid),
+            "sd_s": st.pstdev(resid),
+            "p95_abs_s": a[min(len(a) - 1, int(0.95 * len(a)))],
+            "max_abs_s": a[-1],
+            "within_hold": sum(1 for x in a if x <= HOLD_S) / len(a),
+        },
+    }
 
 
 def _fmt(r: dict) -> str:
@@ -178,12 +231,44 @@ def _fmt(r: dict) -> str:
             f"{s['max']:+.3f} | {s['p95_abs']:.3f} | {100 * s['within_hold']:.0f}% "
             f"| {s['drift_s_per_min']:+.4f} |"
         )
+    ps = r.get("per_stream")
+    if ps:
+        res = ps["residual"]
+        lines.append(
+            f"per-stream G-B medians {ps['median_g_minus_b_s']}; within-stream "
+            f"residual n={res['n']} sd {res['sd_s']:.3f} p95 {res['p95_abs_s']:.3f}"
+            f" max {res['max_abs_s']:.2f} within 300 ms "
+            f"{100 * res['within_hold']:.1f}%"
+        )
+    a = r.get("arrival_after_startup")
+    if a:
+        lines.append(
+            f"arrival after start-up: n={a['n']} sd {a['sd_s']:.3f} range "
+            f"{a['range_s']:.3f} max dev {a['max_abs_dev_s']:.3f}"
+        )
     return "\n".join(lines)
 
 
 if __name__ == "__main__":
     script = json.loads(Path(sys.argv[1]).read_text())
+    pooled: list[dict] = []
     for p in sys.argv[2:]:
-        rep = analyze(script, json.loads(Path(p).read_text()))
+        run = json.loads(Path(p).read_text())
+        # Stream offsets come from the adapter's log next to the run.
+        log = Path(p).with_name(f"{run['label']}.server.log")
+        if log.exists():
+            run["stream_offsets"] = [
+                float(x) for x in re.findall(r"offset_s=([\d.]+)", log.read_text())
+            ]
+        rep = analyze(script, run)
+        pooled.append(rep)
         Path(p).with_suffix(".report.json").write_text(json.dumps(rep, indent=1))
         print(_fmt(rep), "\n")
+    # Pooled within-stream residual across every run given: the figure the
+    # note quotes for "Google t_start within one stream".
+    ns = [r["per_stream"]["residual"] for r in pooled if r.get("per_stream")]
+    if len(ns) > 1:
+        n = sum(x["n"] for x in ns)
+        ok = sum(round(x["within_hold"] * x["n"]) for x in ns)
+        print(f"pooled within-stream residual: {ok}/{n} within 300 ms "
+              f"({100 * ok / n:.1f}%) over {len(ns)} runs")

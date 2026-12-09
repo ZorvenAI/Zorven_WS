@@ -2,12 +2,12 @@
 # One real-limit run and N short-limit runs, sequentially so they don't share
 # the CPU. Needs ADC for Google STT v2 and the scripts from make_script.py.
 #
-#   ./run_all.sh [short_runs]
+#   ./run_all.sh [short_runs]   (default 5, as in results/)
 set -euo pipefail
 cd "$(dirname "$0")"
 source ../.venv/bin/activate
 PORT=8765
-SHORT_RUNS=${1:-4}
+SHORT_RUNS=${1:-5}
 
 one() { # label limit script seconds
   python server.py --label "$1" --stream-limit "$2" --port $PORT --out out/runs \
