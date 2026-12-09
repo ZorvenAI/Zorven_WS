@@ -116,25 +116,31 @@ async def _transcribe(
     return finals
 
 
-def _assert_timeline(finals: list[STTResult], duration_s: float) -> None:
-    assert len(finals) >= 5, [f.text for f in finals]
+def _timeline_problems(finals: list[STTResult], duration_s: float) -> list[str]:
+    """Everything wrong with the transcript's timeline; empty when it is right."""
+    if len(finals) < 5:
+        return [f"only {len(finals)} finals: {[f.text for f in finals]}"]
+    problems = []
 
     # Lines from the outgoing and incoming streams interleave during the
     # overlap, so a step back of up to the overlap is expected, plus a second
     # for a sentence that straddles the handover (measured: 5.2 s). The bug
     # stepped back a whole stream: 10-15 s here, 280 s in production.
     for prev, cur in zip(finals, finals[1:]):
-        assert cur.t_start >= prev.t_start - (OVERLAP_S + 1.0), (
-            f"t_start went back from {prev.t_start:.1f}s ({prev.text!r}) "
-            f"to {cur.t_start:.1f}s ({cur.text!r})"
-        )
+        if cur.t_start < prev.t_start - (OVERLAP_S + 1.0):
+            problems.append(
+                f"t_start went back from {prev.t_start:.1f}s ({prev.text!r}) "
+                f"to {cur.t_start:.1f}s ({cur.text!r})"
+            )
 
     # The last words of a 70 s recording are spoken near its end. With the
     # pre-#731 offsets they were stamped at roughly 25 s.
     last_end = max(f.t_end for f in finals)
-    assert (
-        duration_s - 10 <= last_end <= duration_s + 3
-    ), f"last line ends at {last_end:.1f}s; recording is {duration_s:.1f}s"
+    if not duration_s - 10 <= last_end <= duration_s + 3:
+        problems.append(
+            f"last line ends at {last_end:.1f}s; recording is {duration_s:.1f}s"
+        )
+    return problems
 
 
 @pytest.mark.asyncio
@@ -145,7 +151,7 @@ async def test_linear16_timestamps_keep_rising_across_rollovers():
 
     finals = await _transcribe(chunks, CHUNK_S, codec="LINEAR16", sample_rate=rate)
 
-    _assert_timeline(finals, duration)
+    assert _timeline_problems(finals, duration) == []
 
 
 @pytest.mark.asyncio
@@ -178,7 +184,7 @@ async def test_webm_opus_timestamps_keep_rising_across_rollovers(tmp_path):
         chunks, duration / len(chunks), codec="WEBM_OPUS", sample_rate=48000
     )
 
-    _assert_timeline(finals, duration)
+    assert _timeline_problems(finals, duration) == []
 
 
 @pytest.mark.asyncio
