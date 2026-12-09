@@ -27,7 +27,9 @@ from app.providers.stt import (
     GoogleSTTAdapter,
     STTResult,
     STTUnavailable,
+    DEDUP_WINDOW_S,
     _dedup_key,
+    _is_duplicate,
 )
 
 pytestmark = pytest.mark.unit
@@ -205,6 +207,50 @@ def test_dedup_removes_duplicate_finals():
     assert len(kept) == 2
     assert kept[0].text == "We started."
     assert kept[1].text == "In 2016."
+
+
+def _final(text: str, t: float) -> STTResult:
+    return STTResult(text=text, is_final=True, t_start=t, t_end=t + 2, stability=1.0)
+
+
+OUTGOING, INCOMING = 30.0, 40.0  # streams are identified by their offset_s
+
+
+def _seen(text: str, t: float, stream: float) -> dict[tuple[float, str], float]:
+    return {_dedup_key(_final(text, t)): stream}
+
+
+def test_overlap_copy_a_tenth_apart_is_a_duplicate():
+    # Measured against real STT v2 (#731): the two streams of a rollover
+    # stamped the same sentence at 42.2 s and 42.3 s.
+    seen = _seen("Who are your main competitors?", 42.2, OUTGOING)
+    copy = _final(" who are your main competitors?", 42.3)
+    assert _is_duplicate(seen, copy, INCOMING)
+
+
+def test_same_words_further_apart_than_the_window_are_kept():
+    seen = _seen("Yes.", 10.0, OUTGOING)
+    later = _final("Yes.", 10.0 + DEDUP_WINDOW_S + 0.1)
+    assert not _is_duplicate(seen, later, INCOMING)
+    assert _is_duplicate(seen, _final("Yes.", 10.0 + DEDUP_WINDOW_S), INCOMING)
+
+
+def test_a_repeat_on_the_same_stream_is_kept():
+    # One speaker saying "No." twice within a second is two lines of a legal
+    # transcript. The window is for the overlap between streams only.
+    seen = _seen("No.", 120.3, OUTGOING)
+    assert not _is_duplicate(seen, _final("No.", 121.1), OUTGOING)
+
+
+def test_an_exact_repeat_is_dropped_from_either_stream():
+    seen = _seen("We started.", 280.1, OUTGOING)
+    assert _is_duplicate(seen, _final("We started.", 280.1), OUTGOING)
+    assert _is_duplicate(seen, _final("We started.", 280.1), INCOMING)
+
+
+def test_different_words_at_the_same_time_are_kept():
+    seen = _seen("We started.", 5.0, OUTGOING)
+    assert not _is_duplicate(seen, _final("In 2016.", 5.0), INCOMING)
 
 
 def test_dedup_does_not_drop_partials():

@@ -1,0 +1,209 @@
+"""Transcript timestamps across STT stream rollovers, against real STT v2 (#731).
+
+``GoogleSTTAdapter`` replaces its Google stream every ``stream_limit_s``
+seconds. Each new stream's word offsets start again at zero, so the adapter
+must add how far into the meeting that stream began. Before #731 it added the
+time since the *previous* stream started, which is right for the second
+stream and wrong for every one after it: from the third stream on, lines were
+stamped minutes too early.
+
+These tests feed a real recording in real time (the adapter's clock is wall
+time, as it is in a live meeting) with a short ``stream_limit_s`` so a
+70-second fixture crosses several rollovers, and check the timestamps Google
+hands back against the recording's own length.
+
+Needs Application Default Credentials that can call STT v2 in the project
+named by ``OIA_TEST_STT_PROJECT`` (default ``zorven-503517``). Without them
+the tests skip; with ``OIA_TEST_GOOGLE_STT`` set they fail instead, so a run
+that promised real STT cannot pass by covering nothing. CI has no STT
+credentials, so these run locally only.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import subprocess
+import time
+import wave
+from pathlib import Path
+from typing import AsyncIterator
+
+import pytest
+from structlog.testing import capture_logs
+
+from app.providers.stt import OVERLAP_S, GoogleSTTAdapter, STTResult
+
+pytestmark = pytest.mark.integration
+
+FIXTURE = (
+    Path(__file__).resolve().parents[3]
+    / "tests"
+    / "fixtures"
+    / "two_speaker_onboarding_sample.wav"
+)
+PROJECT = os.environ.get("OIA_TEST_STT_PROJECT", "zorven-503517")
+STREAM_LIMIT_S = 10
+CHUNK_S = 0.1
+
+
+def _adc_available() -> bool:
+    # Refresh, not just load: an expired ADC file loads fine and only fails
+    # once the stream opens, which would read as an STT failure.
+    try:
+        import google.auth
+        import google.auth.transport.requests
+
+        creds, _ = google.auth.default(
+            scopes=["https://www.googleapis.com/auth/cloud-platform"]
+        )
+        creds.refresh(google.auth.transport.requests.Request())
+        return True
+    except Exception:
+        return False
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _real_stt() -> None:
+    reason = None
+    if not FIXTURE.exists():
+        reason = f"audio fixture missing: {FIXTURE}"
+    elif not _adc_available():
+        reason = "no Application Default Credentials for Google STT v2"
+    if reason:
+        if os.environ.get("OIA_TEST_GOOGLE_STT"):
+            pytest.fail(f"OIA_TEST_GOOGLE_STT is set but {reason}")
+        pytest.skip(reason)
+
+
+def _fixture_pcm() -> tuple[bytes, int, float]:
+    with wave.open(str(FIXTURE)) as w:
+        assert w.getnchannels() == 1 and w.getsampwidth() == 2
+        rate = w.getframerate()
+        frames = w.getnframes()
+        return w.readframes(frames), rate, frames / rate
+
+
+async def _paced(chunks: list[bytes], seconds_each: float) -> AsyncIterator[bytes]:
+    """Yield chunks on a real-time schedule, as a browser would send them."""
+    start = time.monotonic()
+    for i, chunk in enumerate(chunks):
+        due = start + i * seconds_each
+        delay = due - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        yield chunk
+
+
+async def _transcribe(
+    chunks: list[bytes], seconds_each: float, *, codec: str, sample_rate: int
+) -> list[STTResult]:
+    adapter = GoogleSTTAdapter(project=PROJECT, stream_limit_s=STREAM_LIMIT_S)
+    finals = []
+    with capture_logs() as logs:
+        async for result in adapter.stream(
+            _paced(chunks, seconds_each), sample_rate=sample_rate, codec=codec
+        ):
+            if result.is_final and result.text.strip():
+                finals.append(result)
+    # Prove the rollovers happened rather than infer them from the fixture's
+    # length: a stream that never rolls over gets correct timestamps for free
+    # (a 70 s recording is well inside Google's cap), so the timeline checks
+    # alone could pass while covering nothing.
+    opened = [e for e in logs if e["event"] == "stt_worker_stream_opened"]
+    assert len(opened) >= 4, f"{len(opened)} STT streams opened; need 4+"
+    return finals
+
+
+def _timeline_problems(finals: list[STTResult], duration_s: float) -> list[str]:
+    """Everything wrong with the transcript's timeline; empty when it is right."""
+    if len(finals) < 5:
+        return [f"only {len(finals)} finals: {[f.text for f in finals]}"]
+    problems = []
+
+    # Lines from the outgoing and incoming streams interleave during the
+    # overlap, so a step back of up to the overlap is expected, plus a second
+    # for a sentence that straddles the handover (measured: 5.2 s). The bug
+    # stepped back a whole stream: 10-15 s here, 280 s in production.
+    for prev, cur in zip(finals, finals[1:]):
+        if cur.t_start < prev.t_start - (OVERLAP_S + 1.0):
+            problems.append(
+                f"t_start went back from {prev.t_start:.1f}s ({prev.text!r}) "
+                f"to {cur.t_start:.1f}s ({cur.text!r})"
+            )
+
+    # The last words of a 70 s recording are spoken near its end. With the
+    # pre-#731 offsets they were stamped at roughly 25 s.
+    last_end = max(f.t_end for f in finals)
+    if not duration_s - 10 <= last_end <= duration_s + 3:
+        problems.append(
+            f"last line ends at {last_end:.1f}s; recording is {duration_s:.1f}s"
+        )
+    return problems
+
+
+@pytest.mark.asyncio
+async def test_linear16_timestamps_keep_rising_across_rollovers():
+    pcm, rate, duration = _fixture_pcm()
+    step = int(rate * CHUNK_S) * 2
+    chunks = [pcm[i : i + step] for i in range(0, len(pcm), step)]
+
+    finals = await _transcribe(chunks, CHUNK_S, codec="LINEAR16", sample_rate=rate)
+
+    assert _timeline_problems(finals, duration) == []
+
+
+@pytest.mark.asyncio
+async def test_webm_opus_timestamps_keep_rising_across_rollovers(tmp_path):
+    # The container path re-sends the WebM init segment to each new stream and
+    # has its own offset; the browser records WebM/Opus, so this is the path
+    # live meetings take.
+    if not shutil.which("ffmpeg"):
+        if os.environ.get("OIA_TEST_GOOGLE_STT"):
+            pytest.fail("OIA_TEST_GOOGLE_STT is set but ffmpeg is missing")
+        pytest.skip("ffmpeg is needed to encode the WebM fixture")
+    _, _, duration = _fixture_pcm()
+    webm = tmp_path / "fixture.webm"
+    subprocess.run(
+        [
+            "ffmpeg", "-loglevel", "error", "-i", str(FIXTURE),
+            "-c:a", "libopus", "-ar", "48000", "-ac", "1",
+            # A cluster per second, like MediaRecorder with a timeslice:
+            # the adapter can only start a stream on a cluster boundary.
+            "-cluster_time_limit", "1000", str(webm),
+        ],
+        check=True,
+    )  # fmt: skip
+    data = webm.read_bytes()
+    n = int(duration / CHUNK_S)
+    size = -(-len(data) // n)
+    chunks = [data[i : i + size] for i in range(0, len(data), size)]
+
+    finals = await _transcribe(
+        chunks, duration / len(chunks), codec="WEBM_OPUS", sample_rate=48000
+    )
+
+    assert _timeline_problems(finals, duration) == []
+
+
+@pytest.mark.asyncio
+async def test_overlap_does_not_repeat_lines():
+    # Both streams transcribe the 5 s overlap and stamp the same words about
+    # 0.1 s apart (measured: 42.2 s and 42.3 s). Same text within 2 s of
+    # another line is a repeat; an honest repetition by a speaker is further
+    # apart than that.
+    pcm, rate, _ = _fixture_pcm()
+    step = int(rate * CHUNK_S) * 2
+    chunks = [pcm[i : i + step] for i in range(0, len(pcm), step)]
+
+    finals = await _transcribe(chunks, CHUNK_S, codec="LINEAR16", sample_rate=rate)
+
+    lines = [(f.t_start, f.text.strip().lower()) for f in finals]
+    repeats = [
+        (a, b)
+        for i, a in enumerate(lines)
+        for b in lines[i + 1 :]
+        if a[1] == b[1] and abs(a[0] - b[0]) <= 2.0
+    ]
+    assert repeats == [], repeats
