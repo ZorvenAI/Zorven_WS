@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import AsyncIterator
 
 import pytest
+from structlog.testing import capture_logs
 
 from app.providers.stt import OVERLAP_S, GoogleSTTAdapter, STTResult
 
@@ -100,17 +101,22 @@ async def _transcribe(
 ) -> list[STTResult]:
     adapter = GoogleSTTAdapter(project=PROJECT, stream_limit_s=STREAM_LIMIT_S)
     finals = []
-    async for result in adapter.stream(
-        _paced(chunks, seconds_each), sample_rate=sample_rate, codec=codec
-    ):
-        if result.is_final and result.text.strip():
-            finals.append(result)
+    with capture_logs() as logs:
+        async for result in adapter.stream(
+            _paced(chunks, seconds_each), sample_rate=sample_rate, codec=codec
+        ):
+            if result.is_final and result.text.strip():
+                finals.append(result)
+    # Prove the rollovers happened rather than infer them from the fixture's
+    # length: a stream that never rolls over gets correct timestamps for free
+    # (a 70 s recording is well inside Google's cap), so the timeline checks
+    # alone could pass while covering nothing.
+    opened = [e for e in logs if e["event"] == "stt_worker_stream_opened"]
+    assert len(opened) >= 4, f"{len(opened)} STT streams opened; need 4+"
     return finals
 
 
 def _assert_timeline(finals: list[STTResult], duration_s: float) -> None:
-    rollovers = int(duration_s // (STREAM_LIMIT_S + OVERLAP_S))
-    assert rollovers >= 3, "fixture too short to reach a third stream"
     assert len(finals) >= 5, [f.text for f in finals]
 
     # Lines from the outgoing and incoming streams interleave during the

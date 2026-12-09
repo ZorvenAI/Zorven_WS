@@ -97,20 +97,36 @@ def _dedup_key(result: STTResult) -> tuple[float, str]:
     return (round(result.t_start, 1), result.text[:40].strip().lower())
 
 
-#: How far apart two streams may stamp the same words and still count as one
-#: line. Each stream's offset is the wall-clock arrival of its first chunk, so
-#: the outgoing and incoming streams of a rollover disagree by up to a chunk
-#: (~100 ms) plus Google's word-timing jitter. Measured against real STT v2,
-#: the copies landed 0.1 s apart — one rounding step, enough to miss an exact
-#: key (#731).
+#: How far apart the outgoing and incoming streams of a rollover may stamp
+#: the same words and still count as one line. Each stream's offset is the
+#: wall-clock arrival of its first chunk, so the two streams' clocks differ by
+#: that arrival jitter plus Google's word timing. Measured against real STT
+#: v2 the copies landed 0.1 s apart (42.2 s vs 42.3 s), one rounding step, so
+#: an exact key misses them; 1 s is that skew with a wide margin (#731).
 DEDUP_WINDOW_S = 1.0
 
+#: Final keys already emitted, each mapped to the stream that emitted it. A
+#: stream is identified by its ``offset_s``, which is distinct per stream.
+SeenFinals = dict[tuple[float, str], float]
 
-def _is_duplicate(seen: set[tuple[float, str]], result: STTResult) -> bool:
-    """Whether a final repeats one already emitted, allowing for clock skew."""
+
+def _is_duplicate(seen: SeenFinals, result: STTResult, stream: float) -> bool:
+    """Whether a final repeats one already emitted.
+
+    An exact key match is a repeat whichever stream sent it. The
+    ``DEDUP_WINDOW_S`` tolerance applies only between *different* streams,
+    i.e. the overlap of a rollover: one speaker saying "No." twice within a
+    second is two lines of a legal transcript, not one.
+    """
     t, text = _dedup_key(result)
+    if (t, text) in seen:
+        return True
     steps = round(DEDUP_WINDOW_S * 10)
-    return any((round(t + k / 10, 1), text) in seen for k in range(-steps, steps + 1))
+    for k in range(-steps, steps + 1):
+        other = seen.get((round(t + k / 10, 1), text))
+        if other is not None and other != stream:
+            return True
+    return False
 
 
 # ── Google STT v2 ────────────────────────────────────────────────────
@@ -125,8 +141,9 @@ class GoogleSTTAdapter(STTAdapter):
 
     Stream rollover (AC-3): at ``stream_limit_s`` seconds, a new Google
     stream opens with a 5-second audio overlap. Finals in the overlap
-    window are deduplicated by ``(round(t_start, 1), text[:40])`` so the
-    operator sees neither a gap nor a duplicate.
+    window are deduplicated so the operator sees neither a gap nor a
+    duplicate: the same ``text[:40]`` from the other stream within
+    ``DEDUP_WINDOW_S`` is one line (see ``_is_duplicate``).
     """
 
     def __init__(
@@ -246,8 +263,10 @@ class GoogleSTTAdapter(STTAdapter):
         init_buffer = bytearray() if container else None
         init_segment: bytes | None = None
 
-        result_q: asyncio.Queue[STTResult | Exception | None] = asyncio.Queue()
-        seen: set[tuple[float, str]] = set()
+        result_q: asyncio.Queue[tuple[float, STTResult] | Exception | None] = (
+            asyncio.Queue()
+        )
+        seen: SeenFinals = {}
         current_feed: asyncio.Queue[bytes | None] = asyncio.Queue()
         # Two clocks. ``stream_start`` restarts with each Google stream and
         # decides when to roll over. ``session_start`` never moves: each new
@@ -416,7 +435,7 @@ class GoogleSTTAdapter(STTAdapter):
     async def _stream_worker(
         self,
         audio_q: asyncio.Queue[bytes | None],
-        result_q: asyncio.Queue[STTResult | Exception | None],
+        result_q: asyncio.Queue[tuple[float, STTResult] | Exception | None],
         *,
         config: Any,
         offset_s: float,
@@ -449,15 +468,18 @@ class GoogleSTTAdapter(STTAdapter):
                     alt = result.alternatives[0]
                     t_start, t_end = self._timestamps(result, alt, offset_s)
                     await result_q.put(
-                        STTResult(
-                            text=alt.transcript,
-                            is_final=result.is_final,
-                            t_start=t_start,
-                            t_end=t_end,
-                            stability=getattr(
-                                result,
-                                "stability",
-                                1.0 if result.is_final else 0.5,
+                        (
+                            offset_s,
+                            STTResult(
+                                text=alt.transcript,
+                                is_final=result.is_final,
+                                t_start=t_start,
+                                t_end=t_end,
+                                stability=getattr(
+                                    result,
+                                    "stability",
+                                    1.0 if result.is_final else 0.5,
+                                ),
                             ),
                         )
                     )
@@ -485,8 +507,8 @@ class GoogleSTTAdapter(STTAdapter):
 
     @staticmethod
     async def _drain_q(
-        result_q: asyncio.Queue[STTResult | Exception | None],
-        seen: set[tuple[float, str]],
+        result_q: asyncio.Queue[tuple[float, STTResult] | Exception | None],
+        seen: SeenFinals,
     ) -> AsyncIterator[STTResult]:
         while not result_q.empty():
             item = result_q.get_nowait()
@@ -494,11 +516,12 @@ class GoogleSTTAdapter(STTAdapter):
                 continue
             if isinstance(item, Exception):
                 raise item
-            if item.is_final:
-                if _is_duplicate(seen, item):
+            stream, result = item
+            if result.is_final:
+                if _is_duplicate(seen, result, stream):
                     continue
-                seen.add(_dedup_key(item))
-            yield item
+                seen[_dedup_key(result)] = stream
+            yield result
 
     @staticmethod
     def _encoding_for(codec: str) -> Any:
