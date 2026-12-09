@@ -1,0 +1,91 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>#665 multi-channel check</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 2rem; max-width: 46rem; }
+  table { border-collapse: collapse; margin-top: 1rem; }
+  td, th { border: 1px solid #999; padding: .3rem .6rem; text-align: right; }
+  .bar { display: inline-block; height: .8rem; background: #3a7; vertical-align: middle; }
+</style>
+<h1>Multi-channel capture check (#665, D-2)</h1>
+<p>
+  Answers one question for O-09: does <code>getUserMedia({audio: {channelCount: N}})</code>
+  deliver N separate channels from a real interface (Scarlett 2i2, Zoom H6), or
+  does the browser mix them down?
+</p>
+<ol>
+  <li>Plug in the interface, with a mic on each input you want to test.</li>
+  <li>Open this file in Chrome (<code>file://</code> works) and allow the microphone.</li>
+  <li>Pick the device and channel count, press Start, then speak into <b>one mic at a time</b>.</li>
+  <li>Screenshot the result table for each mic and send them back.</li>
+</ol>
+<p>
+  <label>Device <select id="dev"></select></label>
+  <label>Channels <select id="n"><option>2</option><option>4</option><option>1</option></select></label>
+  <label><input type="checkbox" id="raw" checked> disable echo cancellation / noise suppression / AGC</label>
+  <button id="go">Start</button>
+</p>
+<div id="out"></div>
+<script>
+const out = document.getElementById('out');
+async function listDevices() {
+  // Labels only appear after permission has been granted once.
+  try { (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach(t => t.stop()); } catch {}
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+  document.getElementById('dev').innerHTML =
+    devs.map(d => `<option value="${d.deviceId}">${d.label || d.deviceId}</option>`).join('');
+}
+listDevices();
+
+document.getElementById('go').onclick = async () => {
+  const n = Number(document.getElementById('n').value);
+  const raw = document.getElementById('raw').checked;
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      ...(document.getElementById('dev').value
+        ? { deviceId: { exact: document.getElementById('dev').value } } : {}),
+      channelCount: { ideal: n },
+      echoCancellation: !raw, noiseSuppression: !raw, autoGainControl: !raw,
+    },
+  }); } catch (e) {
+    out.innerHTML = `<p><b>${e.name}</b>: ${e.message || e.constraint || ''}</p>`;
+    return;
+  }
+  const track = stream.getAudioTracks()[0];
+  const s = track.getSettings();
+  const ctx = new AudioContext();
+  const src = ctx.createMediaStreamSource(stream);
+  // A source node always reports channelCount 2; the track setting is the truth.
+  const delivered = s.channelCount ?? n;
+  const split = ctx.createChannelSplitter(Math.max(n, delivered));
+  src.connect(split);
+  const analysers = [];
+  for (let c = 0; c < Math.max(n, delivered); c++) {
+    const a = ctx.createAnalyser(); a.fftSize = 2048;
+    split.connect(a, c); analysers.push(a);
+  }
+  const buf = new Float32Array(2048);
+  const peak = analysers.map(() => 0);
+  const draw = () => {
+    const rows = analysers.map((a, c) => {
+      a.getFloatTimeDomainData(buf);
+      let sum = 0; for (const v of buf) sum += v * v;
+      const rms = Math.sqrt(sum / buf.length);
+      peak[c] = Math.max(peak[c] * 0.995, rms);
+      return `<tr><td>${c}</td><td>${rms.toFixed(4)}</td><td>${peak[c].toFixed(4)}</td>
+        <td style="text-align:left"><span class="bar" style="width:${Math.min(300, rms * 3000)}px"></span></td></tr>`;
+    }).join('');
+    out.innerHTML = `
+      <p><b>${track.label}</b><br>
+      asked for <b>${n}</b> channels &rarr; track settings channelCount <b>${s.channelCount ?? 'n/a'}</b>,
+      sampleRate ${s.sampleRate ?? ctx.sampleRate},
+      ${navigator.userAgent.match(/Chrome\/[\d.]+/)?.[0] ?? navigator.userAgent}</p>
+      <p>Separate channels show up as <i>one</i> row moving while you speak into one mic.
+      Identical rows mean the browser mixed the inputs together.</p>
+      <table><tr><th>channel</th><th>RMS now</th><th>recent peak</th><th></th></tr>${rows}</table>`;
+    requestAnimationFrame(draw);
+  };
+  draw();
+};
+</script>

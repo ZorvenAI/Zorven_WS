@@ -1,0 +1,10 @@
+{"chunk": 200, "chunk_join": {"first_heard": 4, "due": 4, "err_s": -0.12}, "cluster_join": {"first_heard": 4, "due": 4, "err_s": -0.06}, "cluster_tc_minus_audio": 0.059}
+{"chunk": 600, "chunk_join": {"first_heard": 10, "due": 10, "err_s": -0.22}, "cluster_join": {"first_heard": 10, "due": 10, "err_s": -0.16}, "cluster_tc_minus_audio": 0.059}
+{"chunk": 1000, "chunk_join": {"first_heard": 16, "due": 16, "err_s": -0.12}, "cluster_join": {"first_heard": 16, "due": 16, "err_s": -0.06}, "cluster_tc_minus_audio": 0.059}
+{"chunk": 1400, "chunk_join": {"first_heard": 22, "due": 22, "err_s": -0.1}, "cluster_join": {"first_heard": 22, "due": 22, "err_s": -0.06}, "cluster_tc_minus_audio": 0.048}
+{"chunk": 1800, "chunk_join": {"first_heard": 28, "due": 28, "err_s": -0.12}, "cluster_join": {"first_heard": 28, "due": 28, "err_s": -0.06}, "cluster_tc_minus_audio": 0.059}
+{"chunk": 2200, "chunk_join": {"first_heard": 34, "due": 34, "err_s": -0.12}, "cluster_join": {"first_heard": 34, "due": 34, "err_s": -0.06}, "cluster_tc_minus_audio": 0.059}
+{"chunk": 2600, "chunk_join": {"first_heard": 40, "due": 40, "err_s": -0.12}, "cluster_join": {"first_heard": 40, "due": 40, "err_s": -0.06}, "cluster_tc_minus_audio": 0.059}
+{"chunk": 3000, "chunk_join": {"first_heard": 46, "due": 46, "err_s": -0.12}, "cluster_join": {"first_heard": 46, "due": 46, "err_s": -0.06}, "cluster_tc_minus_audio": 0.059}
+{"chunk": 3400, "chunk_join": {"first_heard": 52, "due": 52, "err_s": -0.12}, "cluster_join": {"first_heard": 52, "due": 52, "err_s": -0.06}, "cluster_tc_minus_audio": 0.059}
+{"chunk": 3800, "chunk_join": {"first_heard": 58, "due": 58, "err_s": -0.12}, "cluster_join": {"first_heard": 58, "due": 58, "err_s": -0.06}, "cluster_tc_minus_audio": 0.059}
