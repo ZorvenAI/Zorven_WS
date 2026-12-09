@@ -28,6 +28,7 @@ from app.circuit_breaker.breaker import (
     CircuitBreakerOpen,
 )
 from app.core.logging import get_logger
+from app.providers.webm import WebMClusterTracker
 
 logger = get_logger(__name__)
 
@@ -165,31 +166,60 @@ class GoogleSTTAdapter(STTAdapter):
         self._stream_limit_s = stream_limit_s
         self._breaker = breaker or BreakerRegistry().get(DEPENDENCY)
         self._client: Any = None
+        self._client_lock = asyncio.Lock()
 
     @property
     def configured(self) -> bool:
         return bool(self._project)
 
-    def _ensure_client(self) -> Any:
+    def _load_credentials(self) -> Any:
+        """Import the client library and load credentials: the slow, blocking
+        part of building a client (~2.3 s measured), safe off the loop."""
+        import google.cloud.speech_v2  # noqa: F401  (warms the import)
+
+        if self._credentials_path:
+            from google.oauth2 import service_account
+
+            _load = service_account.Credentials.from_service_account_file
+            return _load(self._credentials_path)  # type: ignore[no-untyped-call]
+        import google.auth
+
+        creds, _ = google.auth.default(
+            scopes=["https://www.googleapis.com/auth/cloud-platform"]
+        )
+        return creds
+
+    async def _ensure_client(self) -> Any:
         """Create the async client on first use and hold it.
 
         Mirrors ``llm.py``'s held-owner pattern — letting the client be
         garbage-collected between calls closed it, and every subsequent
         call failed with "client has been closed".
+
+        Importing the library and loading credentials blocked the event loop
+        for several seconds on first use, stalling every socket on the
+        instance (#735), so both run in a worker thread. The client itself is
+        constructed here, on the loop: its gRPC channel binds to the running
+        loop and fails if made in a thread. With credentials in hand that
+        takes ~10 ms. The lock stops two first streams building two clients.
         """
         if self._client is None:
-            from google.cloud.speech_v2 import SpeechAsyncClient
+            async with self._client_lock:
+                if self._client is None:
+                    creds = await asyncio.to_thread(self._load_credentials)
+                    from google.cloud.speech_v2 import SpeechAsyncClient
 
-            kwargs: dict[str, Any] = {}
-            if self._credentials_path:
-                from google.oauth2 import service_account
-
-                _load = service_account.Credentials.from_service_account_file
-                kwargs["credentials"] = _load(  # type: ignore[no-untyped-call]
-                    self._credentials_path
-                )
-            self._client = SpeechAsyncClient(**kwargs)
+                    self._client = SpeechAsyncClient(credentials=creds)
         return self._client
+
+    async def warm(self) -> None:
+        """Build the client ahead of the first meeting. Never raises: a
+        failure here is retried, and reported, by the first real stream."""
+        try:
+            await self._ensure_client()
+            logger.info("stt_client_warmed")
+        except Exception as exc:
+            logger.warning("stt_client_warm_failed", error=type(exc).__name__)
 
     async def stream(
         self,
@@ -259,23 +289,29 @@ class GoogleSTTAdapter(STTAdapter):
         )
 
         container = self._is_container_codec(codec)
+        # WebM: join every new stream at a Cluster and stamp it with that
+        # Cluster's Timecode, the recorder's own audio clock (#735). OGG has
+        # pages, not Clusters, and is only used where WebM isn't supported:
+        # it keeps the chunk join and wall-clock offset of #731.
+        webm = WebMClusterTracker() if "webm" in codec.lower() else None
         _CLUSTER_ID = b"\x1f\x43\xb6\x75"
-        init_buffer = bytearray() if container else None
-        init_segment: bytes | None = None
+        ogg_buffer = bytearray() if container and webm is None else None
+        ogg_init: bytes | None = None
+        bytes_per_s = sample_rate * 2  # LINEAR16 mono
 
         result_q: asyncio.Queue[tuple[float, STTResult] | Exception | None] = (
             asyncio.Queue()
         )
         seen: SeenFinals = {}
         current_feed: asyncio.Queue[bytes | None] = asyncio.Queue()
-        # Two clocks. ``stream_start`` restarts with each Google stream and
-        # decides when to roll over. ``session_start`` never moves: each new
-        # stream's word offsets begin at zero, so it is stamped with how far
-        # into the meeting it began, not how long the previous stream ran
-        # (#731 — that was right for the second stream only).
+        # ``stream_start`` restarts with each Google stream and decides when
+        # to roll over: a wall-clock decision. Where a stream sits in the
+        # recording comes from the audio (above); ``session_start`` serves
+        # only the OGG fallback.
         session_start = stream_start = time.monotonic()
         last_result_at = time.monotonic()
         last_audio_fed_at = time.monotonic()
+        audio_bytes = 0  # LINEAR16 bytes fed so far
 
         task = asyncio.create_task(
             self._stream_worker(current_feed, result_q, config=config, offset_s=0.0)
@@ -286,23 +322,45 @@ class GoogleSTTAdapter(STTAdapter):
         rolling_over = False
         overlap_started_at = 0.0
 
+        def opening(chunk: bytes, arrived: float) -> tuple[list[bytes], float] | None:
+            """First bytes and offset for a stream starting with this chunk,
+            or None when it can't start cleanly yet (try the next chunk)."""
+            if webm is not None:
+                joined = webm.join()
+                if joined is None:
+                    return None
+                return [joined[0]], joined[1]
+            if ogg_buffer is not None:
+                if ogg_init is None:
+                    return None
+                return [ogg_init, chunk], arrived - session_start
+            return [chunk], (audio_bytes - len(chunk)) / bytes_per_s
+
+        def start_worker(
+            first: list[bytes], offset: float
+        ) -> tuple[asyncio.Queue[bytes | None], asyncio.Task[None]]:
+            feed: asyncio.Queue[bytes | None] = asyncio.Queue()
+            for piece in first:
+                feed.put_nowait(piece)
+            worker = asyncio.create_task(
+                self._stream_worker(feed, result_q, config=config, offset_s=offset)
+            )
+            return feed, worker
+
         try:
             async for chunk in audio:
                 arrived = time.monotonic()
                 elapsed = arrived - stream_start
                 current_feed.put_nowait(chunk)
                 last_audio_fed_at = time.monotonic()
-
-                if container and init_segment is None and init_buffer is not None:
-                    init_buffer.extend(chunk)
-                    idx = init_buffer.find(_CLUSTER_ID)
+                audio_bytes += len(chunk)
+                if webm is not None:
+                    webm.feed(chunk)
+                elif ogg_buffer is not None and ogg_init is None:
+                    ogg_buffer.extend(chunk)
+                    idx = ogg_buffer.find(_CLUSTER_ID)
                     if idx >= 0:
-                        init_segment = bytes(init_buffer[:idx])
-                        init_buffer = None
-                        logger.info(
-                            "stt_init_segment_captured",
-                            size=len(init_segment),
-                        )
+                        ogg_init = bytes(ogg_buffer[:idx])
 
                 if task.done():
                     drain_exc: Exception | None = None
@@ -317,24 +375,22 @@ class GoogleSTTAdapter(STTAdapter):
                         task.exception() if not task.cancelled() else None
                     )
 
-                    if container and init_segment is not None:
-                        logger.info(
-                            "stt_container_rollover_recovery",
-                            elapsed_s=round(elapsed, 1),
-                        )
-                        current_feed = asyncio.Queue()
-                        current_feed.put_nowait(init_segment)
-                        current_feed.put_nowait(chunk)
-                        task = asyncio.create_task(
-                            self._stream_worker(
-                                current_feed,
-                                result_q,
-                                config=config,
-                                offset_s=arrived - session_start,
+                    if container:
+                        first = opening(chunk, arrived)
+                        if first is not None:
+                            logger.info(
+                                "stt_container_rollover_recovery",
+                                elapsed_s=round(elapsed, 1),
                             )
-                        )
-                        stream_start = time.monotonic()
-                        continue
+                            current_feed, task = start_worker(*first)
+                            stream_start = time.monotonic()
+                            continue
+                        if webm is None or webm.init_segment is None:
+                            raise STTUnavailable(
+                                "STT stream ended (time limit reached)",
+                                resync=True,
+                            ) from exc
+                        continue  # mid-restart: join at the next Cluster
 
                     raise STTUnavailable(
                         "STT stream ended (time limit reached)",
@@ -342,42 +398,19 @@ class GoogleSTTAdapter(STTAdapter):
                     ) from exc
 
                 if not rolling_over and elapsed >= self._stream_limit_s:
-                    if not container:
+                    first = opening(chunk, arrived)
+                    if first is not None:
                         rolling_over = True
                         overlap_started_at = time.monotonic()
-                        overlap_feed = asyncio.Queue()
-                        overlap_feed.put_nowait(chunk)
-                        overlap_task = asyncio.create_task(
-                            self._stream_worker(
-                                overlap_feed,
-                                result_q,
-                                config=config,
-                                offset_s=arrived - session_start,
-                            )
-                        )
+                        overlap_feed, overlap_task = start_worker(*first)
                         logger.info(
-                            "stt_rollover_started",
+                            (
+                                "stt_container_rollover_started"
+                                if container
+                                else "stt_rollover_started"
+                            ),
                             elapsed_s=round(elapsed, 1),
                         )
-                    elif init_segment is not None:
-                        rolling_over = True
-                        overlap_started_at = time.monotonic()
-                        overlap_feed = asyncio.Queue()
-                        overlap_feed.put_nowait(init_segment)
-                        overlap_feed.put_nowait(chunk)
-                        overlap_task = asyncio.create_task(
-                            self._stream_worker(
-                                overlap_feed,
-                                result_q,
-                                config=config,
-                                offset_s=arrived - session_start,
-                            )
-                        )
-                        logger.info(
-                            "stt_container_rollover_started",
-                            elapsed_s=round(elapsed, 1),
-                        )
-
                 elif rolling_over and overlap_feed is not None:
                     overlap_feed.put_nowait(chunk)
                     if time.monotonic() - overlap_started_at >= OVERLAP_S:
@@ -457,10 +490,10 @@ class GoogleSTTAdapter(STTAdapter):
                 chunks_sent += 1
                 yield cs.StreamingRecognizeRequest(audio=chunk)
 
-        client = self._ensure_client()
+        client = await self._ensure_client()
         try:
             responses = await client.streaming_recognize(requests=_requests())
-            logger.info("stt_worker_stream_opened", offset_s=round(offset_s, 1))
+            logger.info("stt_worker_stream_opened", offset_s=round(offset_s, 3))
             async for response in responses:
                 for result in response.results:
                     if not result.alternatives:
@@ -580,7 +613,7 @@ class GoogleSTTAdapter(STTAdapter):
         )
 
         try:
-            client = self._ensure_client()
+            client = await self._ensure_client()
             response = await client.recognize(request=request)
             self._breaker.record_success()
         except Exception as exc:
