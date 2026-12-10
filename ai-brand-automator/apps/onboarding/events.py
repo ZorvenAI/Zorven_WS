@@ -39,6 +39,11 @@ EVENT_REF = "EVT-109"
 
 ACTION_CONFIRM = "CONFIRM"
 ACTION_EDIT = "EDIT"
+#: The reviewer settled a CONFLICT by choosing one of the competing values
+#: (#728). Not a correction: the value is itself an extraction, accepted as
+#: it stands, so it carries edit distance 0 and feeds no golden candidate.
+#: Design §12 lists only CONFIRM/EDIT; see ERRATA-03.
+ACTION_PICK = "PICK"
 
 
 def emission_enabled() -> bool:
@@ -94,7 +99,12 @@ def emit_provenance_reviewed(
         # service sets *_KAFKA_ENABLED=false and no deployment/gcp script
         # provisions a broker, so attempting the publish would mean a failed
         # connection and a warning on every single review action.
-        logger.debug("EVT-109 suppressed: Kafka disabled (field=%s)", field_name)
+        logger.debug(
+            "EVT-109 suppressed: Kafka disabled (field=%s action=%s distance=%s)",
+            field_name,
+            action,
+            edit_distance,
+        )
         return payload
 
     try:

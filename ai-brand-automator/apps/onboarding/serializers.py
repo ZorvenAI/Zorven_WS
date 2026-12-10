@@ -265,13 +265,18 @@ class FieldProvenanceSerializer(serializers.ModelSerializer):
 class ProvenanceEditSerializer(serializers.Serializer):
     """The body of ``POST /provenance/{id}/edit/``.
 
-    Only ``final_value``: the reviewer says what the value should be, and the
-    server decides everything else — status, reviewer, timestamp and the edit
-    distance. Accepting ``extracted_value`` would hand a client the one field
-    that must not move.
+    ``final_value``, and whether it was picked from the competing values: the
+    reviewer says what the value should be, and the server decides the rest —
+    status, reviewer, timestamp and the edit distance. Accepting
+    ``extracted_value`` would hand a client the one field that must not move.
     """
 
     final_value = serializers.JSONField()
+    #: True when the reviewer chose one of an open CONFLICT's competing
+    #: values rather than typing one (#728). The server checks the value is
+    #: really one of them, so a client can't use this to keep a correction
+    #: out of the quality metrics.
+    from_candidate = serializers.BooleanField(required=False, default=False)
 
 
 class ConsentScopeSerializer(serializers.Serializer):

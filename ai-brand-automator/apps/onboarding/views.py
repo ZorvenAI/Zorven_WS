@@ -67,6 +67,7 @@ from apps.onboarding.uploads import (
 from apps.onboarding.events import (
     ACTION_CONFIRM,
     ACTION_EDIT,
+    ACTION_PICK,
     emit_consent_verified,
     emit_provenance_reviewed,
 )
@@ -1590,6 +1591,22 @@ class FieldProvenanceViewSet(
         payload = ProvenanceEditSerializer(data=request.data)
         payload.is_valid(raise_exception=True)
         final_value = payload.validated_data["final_value"]
+        # #728: a pick is a choice between two extractions, not a correction.
+        # Only a value the row actually offers counts as one; a stale card
+        # (dispute settled, or the value dropped past the cap) must reload.
+        picked = payload.validated_data["from_candidate"]
+        if picked and not any(
+            c.get("value") == final_value for c in row.conflict_candidates or []
+        ):
+            return Response(
+                {
+                    "final_value": (
+                        "That competing value is no longer offered. "
+                        "Reload the field."
+                    )
+                },
+                status=http.HTTP_409_CONFLICT,
+            )
 
         # Same shape rules as the profile (#712): a string where the budget
         # object belongs is refused here, before anything is written.
@@ -1631,15 +1648,17 @@ class FieldProvenanceViewSet(
             tenant_id=row.tenant_id,
             session_id=row.session_id,
             field_name=row.field_name,
-            action=ACTION_EDIT,
-            edit_distance=distance,
+            action=ACTION_PICK if picked else ACTION_EDIT,
+            edit_distance=0 if picked else distance,
             classification=row.classification,
         )
 
         # The golden dataset scores the extraction prompt against what the
         # reviewer decided. A generated row's text came from the generation
-        # prompt, so an edit to it says nothing about extraction (#709).
-        if row.origin == ProvenanceOrigin.GENERATED:
+        # prompt, so an edit to it says nothing about extraction (#709). A
+        # pick holds no human-written value, only a choice between two
+        # extractions, the first of which a reviewer had accepted (#728).
+        if row.origin == ProvenanceOrigin.GENERATED or picked:
             return Response(self.get_serializer(row).data)
 
         normalised = distance / max(len(extracted_text), len(final_text), 1)

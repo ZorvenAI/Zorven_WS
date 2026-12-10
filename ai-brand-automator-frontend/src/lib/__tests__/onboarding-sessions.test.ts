@@ -19,6 +19,7 @@ import { apiClient } from '@/lib/api';
 import fc from 'fast-check';
 
 import {
+  editProvenance,
   getApprovedQuestionnaire,
   getSessionDetail,
   listRecordings,
@@ -27,9 +28,10 @@ import {
   wizardDeepLink,
 } from '@/lib/onboarding-sessions';
 
-jest.mock('@/lib/api', () => ({ apiClient: { get: jest.fn() } }));
+jest.mock('@/lib/api', () => ({ apiClient: { get: jest.fn(), post: jest.fn() } }));
 
 const mockedGet = apiClient.get as jest.MockedFunction<typeof apiClient.get>;
+const mockedPost = apiClient.post as jest.MockedFunction<typeof apiClient.post>;
 
 function responseOf(body: unknown, ok = true, status = 200): Response {
   return {
@@ -246,5 +248,21 @@ describe('session ids (#714)', () => {
       ),
       { numRuns: 200 },
     );
+  });
+});
+
+describe('editProvenance (#728)', () => {
+  it('marks a picked competing value, and only that', async () => {
+    mockedPost.mockResolvedValue(responseOf({ id: 3 }));
+
+    await editProvenance(3, 'theirs', { fromCandidate: true });
+    await editProvenance(3, 'mine');
+
+    expect(mockedPost.mock.calls[0][1]).toEqual({
+      final_value: 'theirs',
+      from_candidate: true,
+    });
+    // A typed value sends the same body as before #728.
+    expect(mockedPost.mock.calls[1][1]).toEqual({ final_value: 'mine' });
   });
 });

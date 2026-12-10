@@ -21,6 +21,7 @@ import {
 import { formatTime } from '@/lib/onboarding-sessions';
 import type {
   ConflictCandidate,
+  EditOptions,
   FieldProvenanceRow,
   FieldClassification,
   ProvenanceStatus,
@@ -110,7 +111,11 @@ interface ProvenanceCardProps {
   row: FieldProvenanceRow;
   onViewSource?: (row: FieldProvenanceRow) => void;
   onConfirm?: (row: FieldProvenanceRow) => Promise<void>;
-  onEdit?: (row: FieldProvenanceRow, finalValue: unknown) => Promise<void>;
+  onEdit?: (
+    row: FieldProvenanceRow,
+    finalValue: unknown,
+    options?: EditOptions,
+  ) => Promise<void>;
 }
 
 export default function ProvenanceCard({
@@ -225,7 +230,8 @@ export default function ProvenanceCard({
     setPickError(null);
     setPickingIndex(index);
     try {
-      await onEdit(row, candidates[index].value);
+      // #728: a pick, not a correction. The server checks it is still offered.
+      await onEdit(row, candidates[index].value, { fromCandidate: true });
     } catch (err) {
       setPickError(editErrorMessage(err));
     } finally {

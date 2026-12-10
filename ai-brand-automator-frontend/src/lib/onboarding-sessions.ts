@@ -833,13 +833,26 @@ export async function confirmProvenance(
   return (await response.json()) as FieldProvenanceRow;
 }
 
+export interface EditOptions {
+  /**
+   * The value was picked from an open CONFLICT's competing values, not typed
+   * (#728). The server records it as a choice between extractions rather
+   * than a correction, and refuses it (409) if the value is no longer one
+   * of the row's candidates.
+   */
+  fromCandidate?: boolean;
+}
+
 export async function editProvenance(
   rowId: number,
   finalValue: unknown,
+  options: EditOptions = {},
 ): Promise<FieldProvenanceRow> {
   const response = await apiClient.post(
     `${BASE}/provenance/${rowId}/edit/`,
-    { final_value: finalValue },
+    options.fromCandidate
+      ? { final_value: finalValue, from_candidate: true }
+      : { final_value: finalValue },
   );
   if (!response.ok) {
     throw new Error(`API ${response.status}: ${await response.text()}`);

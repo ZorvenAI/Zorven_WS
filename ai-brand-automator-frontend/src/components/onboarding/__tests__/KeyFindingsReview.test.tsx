@@ -353,7 +353,58 @@ it('edit inline saves value via editProvenance API (K-02 AC-2)', async () => {
   fireEvent.click(saveBtn);
 
   await waitFor(() => {
-    expect(mockApi.editProvenance).toHaveBeenCalledWith(1, 'Acme Inc');
+    // A typed value carries no pick flag (#728).
+    expect(mockApi.editProvenance).toHaveBeenCalledWith(1, 'Acme Inc', undefined);
+  });
+});
+
+describe('#728 · picking a competing value', () => {
+  const disputed = () =>
+    makeRow({
+      id: 7,
+      field_name: 'company_name',
+      status: 'CONFLICT',
+      conflict_candidates: [
+        {
+          value: 'Acme Holdings',
+          confidence: 0.8,
+          classification: 'KEY',
+          source_span: null,
+          added_at: '2026-12-10T00:00:00Z',
+        },
+      ],
+    });
+
+  it('sends the pick as a pick', async () => {
+    setupMocks({}, [disputed()]);
+    render(<KeyFindingsReview sessionId="sess-1" />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /Use competing value 1/ }));
+
+    await waitFor(() =>
+      expect(mockApi.editProvenance).toHaveBeenCalledWith(7, 'Acme Holdings', {
+        fromCandidate: true,
+      }),
+    );
+  });
+
+  it('reloads the field when a stale pick is refused', async () => {
+    setupMocks({}, [disputed()]);
+    mockApi.editProvenance.mockRejectedValue(
+      new Error(
+        'API 409: {"final_value":"That competing value is no longer offered. Reload the field."}',
+      ),
+    );
+    render(<KeyFindingsReview sessionId="sess-1" />);
+    await screen.findByRole('button', { name: /Use competing value 1/ });
+    const loadsBefore = mockApi.getSessionProvenance.mock.calls.length;
+
+    fireEvent.click(screen.getByRole('button', { name: /Use competing value 1/ }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'That competing value is no longer offered.',
+    );
+    expect(mockApi.getSessionProvenance.mock.calls.length).toBeGreaterThan(loadsBefore);
   });
 });
 

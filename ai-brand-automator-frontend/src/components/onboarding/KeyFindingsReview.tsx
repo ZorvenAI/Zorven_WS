@@ -25,6 +25,7 @@ import {
   getRecordingDetail,
   listSessionRecordings,
   submitReview,
+  type EditOptions,
   type FieldProvenanceRow,
   type ProcessSummary,
   type ProvenanceGroup,
@@ -154,11 +155,19 @@ export default function KeyFindingsReview({
   );
 
   const handleEdit = useCallback(
-    async (row: FieldProvenanceRow, finalValue: unknown) => {
+    async (row: FieldProvenanceRow, finalValue: unknown, options?: EditOptions) => {
       setActionError(null);
       // A refused edit is shown by the card, beside its inputs (#712), so it
       // is rethrown rather than reported in the page-level banner.
-      await editProvenance(row.id, finalValue);
+      try {
+        await editProvenance(row.id, finalValue, options);
+      } catch (err) {
+        // #728: a refused pick means the card is stale (the dispute was
+        // settled, or the value dropped out). Reload so it shows what's
+        // offered now; the card still shows why.
+        if (options?.fromCandidate) await refresh();
+        throw err;
+      }
       await refresh();
     },
     [refresh],
