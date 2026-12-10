@@ -323,9 +323,18 @@ def test_building_the_client_does_not_block_the_event_loop(tmp_path):
     # process has already imported the library.
     probe = tmp_path / "probe.py"
     probe.write_text(
-        "import asyncio, sys, time\n"
+        "import asyncio, sys, threading, time\n"
         f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
         "from app.providers.stt import GoogleSTTAdapter\n"
+        # Which threads load the client library. Timing alone can't show it:
+        # an import on the loop thread stalled it anywhere from 0.1 to 0.75 s
+        # across runs, inside the noise of a busy machine.
+        "loop_imports = set()\n"
+        "def hook(event, args):\n"
+        "    if (event == 'import' and args[0].startswith('google.cloud.speech')\n"
+        "            and threading.current_thread() is threading.main_thread()):\n"
+        "        loop_imports.add(args[0])\n"
+        "sys.addaudithook(hook)\n"
         "async def main():\n"
         f"    a = GoogleSTTAdapter(project={PROJECT!r})\n"
         "    gaps, last = [], time.monotonic()\n"
@@ -336,17 +345,34 @@ def test_building_the_client_does_not_block_the_event_loop(tmp_path):
         "            now = time.monotonic(); gaps.append(now - last); last = now\n"
         "    t = asyncio.create_task(tick())\n"
         "    start = time.monotonic()\n"
-        "    await a.warm()\n"
+        # As on a cold start: the lifespan's warm-up is still running when
+        # the first meeting opens a stream (the case review found blocking).
+        "    warm = asyncio.create_task(a.warm())\n"
+        "    await asyncio.sleep(0)\n"
+        "    async def audio():\n"
+        "        for _ in range(10):\n"
+        "            yield bytes(3200)\n"
+        "            await asyncio.sleep(0.1)\n"
+        "    try:\n"
+        "        async for _ in a.stream(audio()):\n"
+        "            pass\n"
+        "    except Exception as exc:\n"
+        "        print('stream:', type(exc).__name__, file=sys.stderr)\n"
+        "    await warm\n"
         "    t.cancel()\n"
         "    print(round(max(gaps), 3), round(time.monotonic() - start, 2),\n"
-        "          a._client is not None)\n"
+        "          a._client is not None, ','.join(sorted(loop_imports)) or '-')\n"
         "asyncio.run(main())\n"
     )
     out = subprocess.run(
         [sys.executable, str(probe)], capture_output=True, text=True, check=True
     ).stdout.split()
-    worst_gap, took, built = float(out[-3]), float(out[-2]), out[-1]
+    worst_gap, took, built, on_loop = float(out[-4]), float(out[-3]), out[-2], out[-1]
 
     assert built == "True"
-    # Before #735 the loop stood still for the whole build (seconds).
-    assert worst_gap < 0.25, f"loop blocked {worst_gap}s of a {took}s build"
+    # The cause: every import of the library happens off the loop thread,
+    # including the first stream's, which once raced the warm-up's.
+    assert on_loop == "-", f"imported on the loop thread: {on_loop}"
+    # The symptom, bounded loosely for a busy machine: before #735 the loop
+    # stood still for the whole build (3-7 s).
+    assert worst_gap < 1.0, f"loop blocked {worst_gap}s of a {took}s build"

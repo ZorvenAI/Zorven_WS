@@ -22,6 +22,7 @@ from app.providers.webm import (
     TYPICAL_CLUSTER_S,
     WebMClusterTracker,
     cluster_timecode,
+    is_webm_header,
 )
 
 FIXTURE = (Path(__file__).parent / "fixtures" / "mediarecorder_20s.webm").read_bytes()
@@ -147,6 +148,53 @@ def test_junk_before_the_first_cluster_is_never_used_as_a_header():
     t.feed(FIXTURE[INIT_LEN : INIT_LEN + 500])
 
     assert t.clusters >= 1
+    assert t.init_segment is None
+    assert t.join() is None
+
+
+@pytest.mark.unit
+def test_header_id_bytes_inside_a_cluster_are_not_a_restart():
+    # Opus payload can spell the EBML ID too. Without a real header after it
+    # (DocType "webm"), it must not restart the clock or become the header.
+    fake = EBML_ID + b"\x84" + b"\x00" * 30
+    nxt = FIXTURE.find(CLUSTER_ID, 3000)
+    t, _ = _feed(FIXTURE[:nxt], list(range(0, nxt, 50)))
+    before = t.media_s
+    t.feed(fake)
+    t.feed(FIXTURE[nxt : nxt + 200])
+
+    assert t.recorders == 1
+    assert t.media_s == pytest.approx(cluster_timecode(FIXTURE, nxt) / 1000)
+    assert t.media_s > before
+    assert t.init_segment == FIXTURE[:INIT_LEN]
+    assert is_webm_header(FIXTURE, 0)
+    assert not is_webm_header(fake + b"\x00" * 300, 0)
+
+
+@pytest.mark.unit
+def test_a_second_restart_before_any_cluster_keeps_only_the_last_header():
+    # restartAudio() twice in quick succession: recorder A sends audio, then
+    # B sends only its header, then C its header and audio.
+    second = FIXTURE.find(CLUSTER_ID, 2000)
+    data = FIXTURE[:second] + FIXTURE[:INIT_LEN] + FIXTURE
+    t, starts = _feed(data, list(range(0, len(data), 7)))
+
+    assert t.init_segment == FIXTURE[:INIT_LEN]
+    joined = t.join()
+    assert joined is not None
+    assert joined[0][:INIT_LEN] == FIXTURE[:INIT_LEN]
+    assert joined[0][INIT_LEN : INIT_LEN + 4] == CLUSTER_ID
+    assert all(b > a for a, b in zip(starts, starts[1:]))
+
+
+@pytest.mark.unit
+def test_a_stream_that_starts_mid_recording_cannot_be_joined():
+    # After an STT recovery the adapter is fed the same recorder mid-way:
+    # no header, so the bytes before the first Cluster are not one.
+    mid = FIXTURE.find(CLUSTER_ID, 5000) + 20
+    t, _ = _feed(FIXTURE[mid:], list(range(0, len(FIXTURE), 31)))
+
+    assert t.clusters > 0
     assert t.init_segment is None
     assert t.join() is None
 

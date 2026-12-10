@@ -274,6 +274,11 @@ class GoogleSTTAdapter(STTAdapter):
         codec: str,
         language: str,
     ) -> AsyncIterator[STTResult]:
+        # Build (or wait, without blocking, for the warm-up to build) the
+        # client first: it imports the library in a worker thread. Importing
+        # it here on the loop thread while that import runs would block the
+        # loop on Python's import lock for the rest of it (#735).
+        await self._ensure_client()
         from google.cloud.speech_v2.types import cloud_speech as cs
 
         config = cs.StreamingRecognitionConfig(
@@ -380,6 +385,26 @@ class GoogleSTTAdapter(STTAdapter):
                         task.exception() if not task.cancelled() else None
                     )
 
+                    if (
+                        rolling_over
+                        and overlap_task is not None
+                        and overlap_feed is not None
+                        and not overlap_task.done()
+                    ):
+                        # The outgoing stream died during the overlap. The
+                        # incoming one is already running on a clean join:
+                        # hand over to it now, so it misses no chunk.
+                        overlap_feed.put_nowait(chunk)
+                        task, current_feed = overlap_task, overlap_feed
+                        overlap_task = overlap_feed = None
+                        rolling_over = False
+                        stream_start = overlap_started_at
+                        logger.info(
+                            "stt_rollover_completed_early",
+                            error=type(exc).__name__ if exc else None,
+                        )
+                        continue
+
                     if container:
                         first = opening(chunk, arrived)
                         if first is not None:
@@ -466,7 +491,12 @@ class GoogleSTTAdapter(STTAdapter):
             if overlap_feed is not None:
                 overlap_feed.put_nowait(None)
 
-            await task
+            if join_wait_since is None:
+                await task
+            elif not task.cancelled():
+                # Audio ended while waiting to rejoin: the dead worker's
+                # error is already handled, and nothing more can be lost.
+                task.exception()
             if overlap_task is not None:
                 await overlap_task
 
@@ -612,6 +642,14 @@ class GoogleSTTAdapter(STTAdapter):
                 degraded_mode=exc.degraded_mode,
             ) from exc
 
+        try:
+            # Before the import below: see _stream_with_rollover.
+            client = await self._ensure_client()
+        except Exception as exc:
+            self._breaker.record_failure()
+            logger.warning("stt_recognize_failed", error=f"{type(exc).__name__}: {exc}")
+            raise STTUnavailable("Clip transcription failed.") from exc
+
         from google.cloud.speech_v2.types import cloud_speech as cs
 
         config = cs.RecognitionConfig(
@@ -630,7 +668,6 @@ class GoogleSTTAdapter(STTAdapter):
         )
 
         try:
-            client = await self._ensure_client()
             response = await client.recognize(request=request)
             self._breaker.record_success()
         except Exception as exc:

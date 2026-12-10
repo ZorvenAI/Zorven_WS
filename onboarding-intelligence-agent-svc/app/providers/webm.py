@@ -91,6 +91,40 @@ def cluster_timecode(b: bytes | bytearray, i: int) -> int | None:
     return int.from_bytes(b[v : v + size], "big")
 
 
+#: An EBML header is a few dozen bytes; anything claiming more is not one.
+_MAX_HEADER = 256
+_DOCTYPE_ID = 0x4282
+
+
+def is_webm_header(b: bytes | bytearray, i: int) -> bool:
+    """Whether a WebM EBML header starts at ``i``: the ID, a known size, and
+    a DocType child that reads ``webm``. Opus payload can spell the 4-byte
+    ID by chance, which on its own would look like a recorder restart.
+
+    Raises :class:`_NeedMore` when the bytes stop before it can tell.
+    """
+    if b[i : i + 4] != EBML_ID:
+        return False
+    try:
+        size, j = _vint(b, i + 4, keep_marker=False)
+        if not 0 < size <= _MAX_HEADER:
+            return False
+        end = j + size
+        if end > len(b):
+            raise _NeedMore
+        while j < end:
+            eid, k = _vint(b, j, keep_marker=True)
+            n, v = _vint(b, k, keep_marker=False)
+            if n < 0 or v + n > end:
+                return False
+            if eid == _DOCTYPE_ID:
+                return bytes(b[v : v + n]) == b"webm"
+            j = v + n
+    except ValueError:
+        return False
+    return False
+
+
 class WebMClusterTracker:
     """Tracks the current Cluster of a WebM stream fed chunk by chunk."""
 
@@ -115,15 +149,27 @@ class WebMClusterTracker:
         self._buf.extend(chunk)
         while True:
             c = self._buf.find(CLUSTER_ID, self._scan)
-            # A new EBML header can only mean a new recorder once we are
-            # inside a Cluster; before that, the buffer starts with one.
-            e = (
-                self._buf.find(EBML_ID, self._scan)
-                if self._cluster_ms is not None
-                else -1
-            )
+            # A header inside a Cluster means a new recorder. Before the
+            # first Cluster the buffer starts with this recorder's header,
+            # so look past it: a later one means the recorder restarted
+            # again before sending audio, and only the last header counts.
+            start = self._scan if self._cluster_ms is not None else max(self._scan, 1)
+            e = self._buf.find(EBML_ID, start)
             if e >= 0 and (c < 0 or e < c):
-                self._restart(e)
+                try:
+                    real = is_webm_header(self._buf, e)
+                except _NeedMore:
+                    self._scan = e
+                    return
+                if not real:
+                    self._scan = e + 1
+                    continue
+                if self._cluster_ms is not None:
+                    self._restart(e)
+                else:
+                    del self._buf[:e]
+                    self._unjoinable = False
+                    self._scan = 4
                 continue
             if c < 0:
                 if len(self._buf) > MAX_BUFFER:
@@ -142,8 +188,14 @@ class WebMClusterTracker:
                 continue
             if self._cluster_ms is None:
                 self.recorders += 1
-                if not self._unjoinable:
+                # Only a real header can be replayed to a new stream. A
+                # stream that began mid-recording (after an STT recovery)
+                # has none, and the bytes before its first Cluster are the
+                # tail of the previous one.
+                if not self._unjoinable and self._buf.startswith(EBML_ID):
                     self.init_segment = bytes(self._buf[:c])
+                else:
+                    self._unjoinable = True
             del self._buf[:c]
             self._partial = False
             self._cluster_ms = tc
