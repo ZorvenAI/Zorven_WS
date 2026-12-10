@@ -9,6 +9,7 @@ fall everywhere: inside IDs, inside Timecodes, between Clusters.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -169,6 +170,23 @@ def test_header_id_bytes_inside_a_cluster_are_not_a_restart():
     assert t.init_segment == FIXTURE[:INIT_LEN]
     assert is_webm_header(FIXTURE, 0)
     assert not is_webm_header(fake + b"\x00" * 300, 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fake_id", [EBML_ID, CLUSTER_ID], ids=["header", "cluster"])
+def test_bytes_packed_with_fake_ids_are_scanned_once(fake_id):
+    # A hostile client can fill a chunk with fake IDs (uvicorn accepts 16 MB
+    # frames). Rescanning the rest of the buffer after each rejected one made
+    # feed() quadratic, on the event loop: measured, a 256 KB chunk took
+    # 6.7-10.3 s. Scanned once, it takes under 0.1 s.
+    t, _ = _feed(FIXTURE[:4000], [])
+    chunk = (fake_id + b"\x00") * (256 * 1024 // 5)
+    started = time.perf_counter()
+    t.feed(chunk)
+    took = time.perf_counter() - started
+
+    assert t.recorders == 1
+    assert took < 1.0, f"{took:.2f}s to scan one 256 KB chunk"
 
 
 @pytest.mark.unit

@@ -147,14 +147,21 @@ class WebMClusterTracker:
 
     def feed(self, chunk: bytes) -> None:
         self._buf.extend(chunk)
+        # Each search's result is reused until the scan passes it or the
+        # buffer is cut. Searching both again after every rejected candidate
+        # would rescan to the end each time: bytes packed with fake IDs
+        # would make one feed() quadratic in the buffer, on the event loop.
+        c = e = -2  # -2: not searched since the buffer last changed
         while True:
-            c = self._buf.find(CLUSTER_ID, self._scan)
             # A header inside a Cluster means a new recorder. Before the
             # first Cluster the buffer starts with this recorder's header,
             # so look past it: a later one means the recorder restarted
             # again before sending audio, and only the last header counts.
             start = self._scan if self._cluster_ms is not None else max(self._scan, 1)
-            e = self._buf.find(EBML_ID, start)
+            if c == -2 or 0 <= c < self._scan:
+                c = self._buf.find(CLUSTER_ID, self._scan)
+            if e == -2 or 0 <= e < start:
+                e = self._buf.find(EBML_ID, start)
             if e >= 0 and (c < 0 or e < c):
                 try:
                     real = is_webm_header(self._buf, e)
@@ -170,6 +177,7 @@ class WebMClusterTracker:
                     del self._buf[:e]
                     self._unjoinable = False
                     self._scan = 4
+                c = e = -2
                 continue
             if c < 0:
                 if len(self._buf) > MAX_BUFFER:
@@ -201,6 +209,7 @@ class WebMClusterTracker:
             self._cluster_ms = tc
             self.clusters += 1
             self._scan = 4
+            c = e = -2
 
     def _overflow(self) -> None:
         # Keep only what might be the start of a split ID. The current
