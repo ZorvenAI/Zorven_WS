@@ -1595,18 +1595,31 @@ class FieldProvenanceViewSet(
         # Only a value the row actually offers counts as one; a stale card
         # (dispute settled, or the value dropped past the cap) must reload.
         picked = payload.validated_data["from_candidate"]
-        if picked and not any(
-            c.get("value") == final_value for c in row.conflict_candidates or []
-        ):
-            return Response(
-                {
-                    "final_value": (
-                        "That competing value is no longer offered. "
-                        "Reload the field."
-                    )
-                },
-                status=http.HTTP_409_CONFLICT,
+        if picked:
+            # Compared in a type-preserving canonical form: Python's == treats
+            # True == 1 and 1200 == 1200.0 as equal, which would let a client
+            # record a different value as a pick. The row then stores the
+            # candidate's own value, never the client's copy of it.
+            wanted = _canonical(final_value)
+            match = next(
+                (
+                    c
+                    for c in row.conflict_candidates or []
+                    if _canonical(c.get("value")) == wanted
+                ),
+                None,
             )
+            if row.status != ProvenanceStatus.CONFLICT or match is None:
+                return Response(
+                    {
+                        "final_value": (
+                            "That competing value is no longer offered. "
+                            "The field now shows its current values."
+                        )
+                    },
+                    status=http.HTTP_409_CONFLICT,
+                )
+            final_value = match["value"]
 
         # Same shape rules as the profile (#712): a string where the budget
         # object belongs is refused here, before anything is written.
@@ -3853,6 +3866,12 @@ def _patch_company_fields_locked(request, tenant, pk):
         },
         status=http.HTTP_200_OK,
     )
+
+
+def _canonical(value) -> str:
+    """JSON with sorted keys: equal only when type and value both match
+    (``1200`` and ``1200.0``, ``True`` and ``1`` stay different)."""
+    return json.dumps(value, sort_keys=True)
 
 
 def _current_value(row):

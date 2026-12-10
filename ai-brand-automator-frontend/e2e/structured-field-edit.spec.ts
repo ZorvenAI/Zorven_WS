@@ -405,9 +405,10 @@ test('a pick the server no longer offers is refused and the card reloads (#728)'
   disputeBudget({ ...CHALLENGER, max: 9900 });
   await budget.getByRole('button', { name: /Use competing value 1/ }).click();
 
-  await expect(budget.getByRole('alert')).toContainText(
-    'That competing value is no longer offered.',
-  );
+  // Reported at page level: the reload can remount the card (#728 review).
+  await expect(
+    page.getByRole('alert').filter({ hasText: 'That competing value is no longer offered.' }),
+  ).toBeVisible();
   // Reloaded: the card now offers the current competing value.
   await expect(budget).toContainText('$9,900');
   expect(profileValue('marketing_budget_range')).toEqual(

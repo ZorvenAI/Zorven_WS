@@ -39,7 +39,10 @@ from tenants.models import Membership
 pytestmark = pytest.mark.django_db
 
 FIELD = "mission_statement"
-STALE = "That competing value is no longer offered. Reload the field."
+STALE = (
+    "That competing value is no longer offered. "
+    "The field now shows its current values."
+)
 
 
 @pytest.fixture
@@ -286,6 +289,60 @@ def test_a_pick_from_a_settled_dispute_is_refused(
 
     assert resp.status_code == 409
     assert evt109() == [("PICK", 0)]
+
+
+@pytest.mark.parametrize(
+    "offered, sent",
+    [
+        ({"min": 1200, "max": 2600}, {"min": 1200.0, "max": 2600}),
+        (1, True),
+        ("1200", 1200),
+    ],
+    ids=["int-vs-float", "int-vs-bool", "str-vs-int"],
+)
+def test_a_value_only_loosely_equal_to_a_candidate_is_refused(
+    tenant, session, admin, evt109, offered, sent  # noqa: F811
+):
+    # Python's == says 1200 == 1200.0 and 1 == True; a pick must be the
+    # candidate itself, or a client could record its own value as a pick.
+    row = make_provenance(
+        session=session,
+        tenant=tenant,
+        field_name=FIELD,
+        extracted_value="reviewed",
+        status=ProvenanceStatus.CONFLICT,
+        conflict_candidates=[{"value": offered}],
+    )
+
+    resp = _edit(admin, tenant, row, sent, from_candidate=True)
+
+    assert resp.status_code == 409
+    row.refresh_from_db()
+    assert row.final_value is None
+    assert evt109() == []
+
+
+def test_stale_candidates_on_a_row_out_of_dispute_are_not_a_pick(
+    tenant, session, admin, evt109  # noqa: F811
+):
+    # Every path that settles a dispute clears the list, but the guard must
+    # not depend on that: no open CONFLICT, no pick.
+    row = make_provenance(
+        session=session,
+        tenant=tenant,
+        field_name=FIELD,
+        extracted_value="reviewed",
+        status=ProvenanceStatus.CONFIRMED,
+        conflict_candidates=[{"value": "leftover"}],
+    )
+
+    resp = _edit(admin, tenant, row, "leftover", from_candidate=True)
+
+    assert resp.status_code == 409
+    row.refresh_from_db()
+    assert row.status == ProvenanceStatus.CONFIRMED
+    assert row.final_value is None
+    assert evt109() == []
 
 
 @pytest.mark.property

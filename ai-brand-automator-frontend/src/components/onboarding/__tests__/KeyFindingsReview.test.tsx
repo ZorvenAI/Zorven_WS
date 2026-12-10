@@ -388,16 +388,28 @@ describe('#728 · picking a competing value', () => {
     );
   });
 
-  it('reloads the field when a stale pick is refused', async () => {
+  it('says why when another reviewer settled the dispute first', async () => {
+    // The reload brings the row back EDITED: it leaves the conflicts section
+    // and its card remounts, so the reason must survive outside the card.
     setupMocks({}, [disputed()]);
     mockApi.editProvenance.mockRejectedValue(
       new Error(
-        'API 409: {"final_value":"That competing value is no longer offered. Reload the field."}',
+        'API 409: {"final_value":"That competing value is no longer offered. The field now shows its current values."}',
       ),
     );
     render(<KeyFindingsReview sessionId="sess-1" />);
     await screen.findByRole('button', { name: /Use competing value 1/ });
     const loadsBefore = mockApi.getSessionProvenance.mock.calls.length;
+    mockApi.getSessionProvenance.mockResolvedValue(
+      makeGroups([
+        makeRow({
+          id: 7,
+          field_name: 'company_name',
+          status: 'EDITED',
+          final_value: 'Acme Holdings',
+        }),
+      ]),
+    );
 
     fireEvent.click(screen.getByRole('button', { name: /Use competing value 1/ }));
 
@@ -405,6 +417,21 @@ describe('#728 · picking a competing value', () => {
       'That competing value is no longer offered.',
     );
     expect(mockApi.getSessionProvenance.mock.calls.length).toBeGreaterThan(loadsBefore);
+    expect(screen.queryByRole('button', { name: /Use competing value/ })).toBeNull();
+  });
+
+  it('does not reload for a pick that failed for another reason', async () => {
+    setupMocks({}, [disputed()]);
+    mockApi.editProvenance.mockRejectedValue(new TypeError('Failed to fetch'));
+    render(<KeyFindingsReview sessionId="sess-1" />);
+    await screen.findByRole('button', { name: /Use competing value 1/ });
+    const loadsBefore = mockApi.getSessionProvenance.mock.calls.length;
+
+    fireEvent.click(screen.getByRole('button', { name: /Use competing value 1/ }));
+
+    // The card reports it, beside the value; nothing else is reloaded.
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not reach the server');
+    expect(mockApi.getSessionProvenance.mock.calls.length).toBe(loadsBefore);
   });
 });
 

@@ -43,6 +43,9 @@ extraction as wrong.
 ## 3. Guard
 
 `POST /onboarding/provenance/{id}/edit/` takes `from_candidate: true` only
-when `final_value` equals one of the row's stored `conflict_candidates`.
+when the row is in `CONFLICT` and `final_value` equals one of its stored
+`conflict_candidates`, compared as sorted-key JSON so that type matters
+(`1200` is not `1200.0`, `1` is not `true`). The row then stores the
+candidate's own value.
 Otherwise it returns 409 and writes nothing, so a client can't record a
 typed correction as a pick to keep it out of these metrics.
