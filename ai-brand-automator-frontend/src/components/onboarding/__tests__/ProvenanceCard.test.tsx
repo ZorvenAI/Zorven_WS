@@ -534,7 +534,51 @@ describe('ProvenanceCard conflict candidates (#725)', () => {
     render(<ProvenanceCard row={r} onEdit={onEdit} />);
 
     fireEvent.click(screen.getByRole('button', { name: /Use competing value 2/ }));
-    await waitFor(() => expect(onEdit).toHaveBeenCalledWith(r, 'second'));
+    // #728: marked as a pick, so the server doesn't record a correction.
+    await waitFor(() =>
+      expect(onEdit).toHaveBeenCalledWith(r, 'second', { fromCandidate: true }),
+    );
+  });
+
+  it('a typed value on a disputed row is not marked as a pick', async () => {
+    const onEdit = jest.fn().mockResolvedValue(undefined);
+    render(
+      <ProvenanceCard
+        row={row({ status: 'CONFLICT', conflict_candidates: [candidate('theirs')] })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.change(screen.getByLabelText(/Edit value for/), {
+      target: { value: 'my own words' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(onEdit.mock.calls[0][1]).toBe('my own words');
+    expect(onEdit.mock.calls[0][2]?.fromCandidate).toBeFalsy();
+  });
+
+  it('shows why a stale pick was refused', async () => {
+    const onEdit = jest
+      .fn()
+      .mockRejectedValue(
+        new Error(
+          'API 409: {"final_value":"That competing value is no longer offered. Reload the field."}',
+        ),
+      );
+    render(
+      <ProvenanceCard
+        row={row({ status: 'CONFLICT', conflict_candidates: [candidate('gone')] })}
+        onEdit={onEdit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Use competing value 1/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'That competing value is no longer offered.',
+    );
   });
 
   it('shows why a picked value was refused', async () => {

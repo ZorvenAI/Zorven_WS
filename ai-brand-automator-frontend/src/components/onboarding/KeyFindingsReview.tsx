@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 
 import { useTenantRole } from '@/hooks/useTenantRole';
-import ProvenanceCard from '@/components/onboarding/ProvenanceCard';
+import ProvenanceCard, { editErrorMessage } from '@/components/onboarding/ProvenanceCard';
 import ProvenanceDrawer from '@/components/onboarding/ProvenanceDrawer';
 import {
   confirmProvenance,
@@ -25,6 +25,7 @@ import {
   getRecordingDetail,
   listSessionRecordings,
   submitReview,
+  type EditOptions,
   type FieldProvenanceRow,
   type ProcessSummary,
   type ProvenanceGroup,
@@ -154,11 +155,25 @@ export default function KeyFindingsReview({
   );
 
   const handleEdit = useCallback(
-    async (row: FieldProvenanceRow, finalValue: unknown) => {
+    async (row: FieldProvenanceRow, finalValue: unknown, options?: EditOptions) => {
       setActionError(null);
       // A refused edit is shown by the card, beside its inputs (#712), so it
       // is rethrown rather than reported in the page-level banner.
-      await editProvenance(row.id, finalValue);
+      try {
+        await editProvenance(row.id, finalValue, options);
+      } catch (err) {
+        // #728: a pick refused with 409 means the card is stale (another
+        // reviewer settled the dispute, or the value was replaced). Reload so
+        // it shows what's offered now. The reload can move the row to another
+        // section and remount its card, losing the card's own error, so the
+        // reason goes in the page banner instead of being rethrown.
+        if (options?.fromCandidate && /^(?:Error:\s*)?API 409:/.test(String(err instanceof Error ? err.message : err))) {
+          await refresh();
+          setActionError(editErrorMessage(err));
+          return;
+        }
+        throw err;
+      }
       await refresh();
     },
     [refresh],
@@ -229,7 +244,10 @@ export default function KeyFindingsReview({
 
       {/* Action error banner */}
       {actionError && (
-        <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-400">
+        <div
+          role="alert"
+          className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-400"
+        >
           {actionError}
         </div>
       )}

@@ -76,7 +76,7 @@ function snapshotRows(): string {
       'from apps.onboarding.models import FieldProvenance',
       `qs = FieldProvenance.objects.filter(session_id=${SESSION_ID}, field_name__in=${JSON.stringify([...FIELDS])})`,
       'assert qs.count() == 2, qs.count()',
-      'print("E2E_SNAPSHOT=" + serializers.serialize("json", qs, fields=("status", "final_value", "reviewed_by", "reviewed_at")))',
+      'print("E2E_SNAPSHOT=" + serializers.serialize("json", qs, fields=("status", "final_value", "reviewed_by", "reviewed_at", "conflict_candidates")))',
     ].join('\n'),
     'E2E_SNAPSHOT',
   );
@@ -94,6 +94,8 @@ function restoreRows(saved: string): void {
       '        status=f["status"], final_value=f["final_value"],',
       '        reviewed_by_id=f["reviewed_by"],',
       '        reviewed_at=parse_datetime(f["reviewed_at"]) if f["reviewed_at"] else None,',
+      // A snapshot from before #728 has no candidates: none were ever set.
+      '        conflict_candidates=f.get("conflict_candidates") or [],',
       '    )',
       'print("E2E_RESTORED=ok")',
     ].join('\n'),
@@ -341,6 +343,74 @@ test('a max below the min is refused with the reason, editor kept open (AC-5, AC
   await expect(budget.getByLabel('Minimum')).toHaveValue('9000');
   await expect(budget.getByTestId('provenance-value')).toHaveText(before);
   // #719: a refused edit leaves the profile as found.
+  expect(profileValue('marketing_budget_range')).toEqual(
+    (JSON.parse(snapshot!.company) as { fields: Record<string, unknown> }).fields
+      .marketing_budget_range,
+  );
+});
+
+/** Put the budget row into dispute with one competing value, as J-05 does. */
+function disputeBudget(challenger: Record<string, unknown>): void {
+  djangoShell(
+    [
+      'import json',
+      'from apps.onboarding.models import FieldProvenance',
+      `FieldProvenance.objects.filter(session_id=${SESSION_ID}, field_name="marketing_budget_range").update(`,
+      '    status="CONFLICT",',
+      `    conflict_candidates=[{"value": json.loads(${JSON.stringify(JSON.stringify(challenger))}), "confidence": 0.8, "classification": "SECONDARY", "source_span": None, "added_at": "2026-12-10T00:00:00+00:00"}],`,
+      ')',
+      'print("E2E_DISPUTED=ok")',
+    ].join('\n'),
+    'E2E_DISPUTED',
+  );
+}
+
+const CHALLENGER = { currency: 'USD', min: 1200, max: 2600, period: 'monthly' };
+
+test('picking a competing value is sent as a pick and settles the dispute (#728)', async ({
+  page,
+}) => {
+  disputeBudget(CHALLENGER);
+  await openReview(page);
+  const budget = card(page, 'Marketing Budget Range');
+
+  const sent = page.waitForRequest(
+    (r) => r.method() === 'POST' && /\/provenance\/\d+\/edit\/$/.test(r.url()),
+  );
+  await budget.getByRole('button', { name: /Use competing value 1/ }).click();
+  expect((await sent).postDataJSON()).toEqual({
+    final_value: CHALLENGER,
+    from_candidate: true,
+  });
+
+  await expect(budget.getByText('EDITED', { exact: true })).toBeVisible();
+  await expect(budget.getByTestId('provenance-value')).toHaveText(
+    /^\$1,200 – \$2,600 per month/,
+  );
+  // #719 still applies to a pick: the owner's choice reaches the profile.
+  const stored = profileValue('marketing_budget_range') as Record<string, unknown>;
+  expect(Number(stored.min)).toBe(1200);
+  expect(Number(stored.max)).toBe(2600);
+});
+
+test('a pick the server no longer offers is refused and the card reloads (#728)', async ({
+  page,
+}) => {
+  disputeBudget(CHALLENGER);
+  await openReview(page);
+  const budget = card(page, 'Marketing Budget Range');
+  await expect(budget.getByRole('button', { name: /Use competing value 1/ })).toBeVisible();
+
+  // Another run replaced the competing value while this card was open.
+  disputeBudget({ ...CHALLENGER, max: 9900 });
+  await budget.getByRole('button', { name: /Use competing value 1/ }).click();
+
+  // Reported at page level: the reload can remount the card (#728 review).
+  await expect(
+    page.getByRole('alert').filter({ hasText: 'That competing value is no longer offered.' }),
+  ).toBeVisible();
+  // Reloaded: the card now offers the current competing value.
+  await expect(budget).toContainText('$9,900');
   expect(profileValue('marketing_budget_range')).toEqual(
     (JSON.parse(snapshot!.company) as { fields: Record<string, unknown> }).fields
       .marketing_budget_range,

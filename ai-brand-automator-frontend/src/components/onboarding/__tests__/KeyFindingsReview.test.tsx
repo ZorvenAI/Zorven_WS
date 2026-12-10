@@ -353,7 +353,85 @@ it('edit inline saves value via editProvenance API (K-02 AC-2)', async () => {
   fireEvent.click(saveBtn);
 
   await waitFor(() => {
-    expect(mockApi.editProvenance).toHaveBeenCalledWith(1, 'Acme Inc');
+    // A typed value carries no pick flag (#728).
+    expect(mockApi.editProvenance).toHaveBeenCalledWith(1, 'Acme Inc', undefined);
+  });
+});
+
+describe('#728 · picking a competing value', () => {
+  const disputed = () =>
+    makeRow({
+      id: 7,
+      field_name: 'company_name',
+      status: 'CONFLICT',
+      conflict_candidates: [
+        {
+          value: 'Acme Holdings',
+          confidence: 0.8,
+          classification: 'KEY',
+          source_span: null,
+          added_at: '2026-12-10T00:00:00Z',
+        },
+      ],
+    });
+
+  it('sends the pick as a pick', async () => {
+    setupMocks({}, [disputed()]);
+    render(<KeyFindingsReview sessionId="sess-1" />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /Use competing value 1/ }));
+
+    await waitFor(() =>
+      expect(mockApi.editProvenance).toHaveBeenCalledWith(7, 'Acme Holdings', {
+        fromCandidate: true,
+      }),
+    );
+  });
+
+  it('says why when another reviewer settled the dispute first', async () => {
+    // The reload brings the row back EDITED: it leaves the conflicts section
+    // and its card remounts, so the reason must survive outside the card.
+    setupMocks({}, [disputed()]);
+    mockApi.editProvenance.mockRejectedValue(
+      new Error(
+        'API 409: {"final_value":"That competing value is no longer offered. The field now shows its current values."}',
+      ),
+    );
+    render(<KeyFindingsReview sessionId="sess-1" />);
+    await screen.findByRole('button', { name: /Use competing value 1/ });
+    const loadsBefore = mockApi.getSessionProvenance.mock.calls.length;
+    mockApi.getSessionProvenance.mockResolvedValue(
+      makeGroups([
+        makeRow({
+          id: 7,
+          field_name: 'company_name',
+          status: 'EDITED',
+          final_value: 'Acme Holdings',
+        }),
+      ]),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Use competing value 1/ }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'That competing value is no longer offered.',
+    );
+    expect(mockApi.getSessionProvenance.mock.calls.length).toBeGreaterThan(loadsBefore);
+    expect(screen.queryByRole('button', { name: /Use competing value/ })).toBeNull();
+  });
+
+  it('does not reload for a pick that failed for another reason', async () => {
+    setupMocks({}, [disputed()]);
+    mockApi.editProvenance.mockRejectedValue(new TypeError('Failed to fetch'));
+    render(<KeyFindingsReview sessionId="sess-1" />);
+    await screen.findByRole('button', { name: /Use competing value 1/ });
+    const loadsBefore = mockApi.getSessionProvenance.mock.calls.length;
+
+    fireEvent.click(screen.getByRole('button', { name: /Use competing value 1/ }));
+
+    // The card reports it, beside the value; nothing else is reloaded.
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not reach the server');
+    expect(mockApi.getSessionProvenance.mock.calls.length).toBe(loadsBefore);
   });
 });
 
