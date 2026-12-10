@@ -10,6 +10,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import pytest
+from django.test import TestCase
 from django.contrib.auth.models import User
 from rest_framework.test import APIClient
 
@@ -97,11 +98,13 @@ class TestEditActionWiring:
             classification=FieldClassification.KEY,
         )
 
-        response = client.post(
-            f"{PROVENANCE}{row.pk}/edit/",
-            {"final_value": "Acme Limited"},
-            format="json",
-        )
+        # The candidate is queued on commit (#733).
+        with TestCase.captureOnCommitCallbacks(execute=True):
+            response = client.post(
+                f"{PROVENANCE}{row.pk}/edit/",
+                {"final_value": "Acme Limited"},
+                format="json",
+            )
 
         assert response.status_code == 200
         mock_delay.assert_called_once()
@@ -140,11 +143,12 @@ class TestEditDistanceNormalization:
             classification=FieldClassification.SECONDARY,
         )
 
-        client.post(
-            f"{PROVENANCE}{row.pk}/edit/",
-            {"final_value": "xyz"},
-            format="json",
-        )
+        with TestCase.captureOnCommitCallbacks(execute=True):
+            client.post(
+                f"{PROVENANCE}{row.pk}/edit/",
+                {"final_value": "xyz"},
+                format="json",
+            )
 
         call_kwargs = mock_delay.call_args.kwargs
         assert 0 < call_kwargs["edit_distance"] <= 1.0

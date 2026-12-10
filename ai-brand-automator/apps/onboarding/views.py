@@ -1676,9 +1676,10 @@ class FieldProvenanceViewSet(
 
         normalised = distance / max(len(extracted_text), len(final_text), 1)
 
-        from apps.onboarding.tasks import emit_golden_candidate
-
-        emit_golden_candidate.delay(
+        # #733: queued only once the edit has committed (a rolled-back edit
+        # sends nothing), and a broker outage costs one candidate, never the
+        # reviewer's edit.
+        candidate = dict(
             tenant_id=str(row.tenant_id),
             session_id=str(row.session_id),
             field_name=row.field_name,
@@ -1688,8 +1689,30 @@ class FieldProvenanceViewSet(
             classification=row.classification,
             evidence_ref=_build_evidence_ref(row),
         )
+        db_transaction.on_commit(lambda: _queue_golden_candidate(candidate))
 
         return Response(self.get_serializer(row).data)
+
+
+def _queue_golden_candidate(candidate: dict) -> None:
+    """Send a golden-dataset candidate to Celery; log, never raise (#733).
+
+    Runs from ``on_commit``, after the edit is saved and the row lock is
+    released. The task ignores its result, so this touches only the broker;
+    with the broker down Celery's own short publish retry fails it in under
+    a second. The candidate is then lost (#733 D-2): the log names the field
+    and the error type, never the values, which are the reviewer's words.
+    """
+    from apps.onboarding.tasks import emit_golden_candidate
+
+    try:
+        emit_golden_candidate.delay(**candidate)
+    except Exception as exc:  # noqa: BLE001 - any broker failure, by design
+        logger.warning(
+            "golden_candidate_not_queued field=%s error=%s",
+            candidate["field_name"],
+            type(exc).__name__,
+        )
 
 
 def _write_reviewed_value(row) -> None:
