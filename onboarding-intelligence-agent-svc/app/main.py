@@ -332,6 +332,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "stt_not_configured",
                 detail="live transcription unavailable — set OIA_STT_PROJECT",
             )
+        else:
+            # Build the Google client now, in a thread, so the first meeting
+            # on this instance doesn't wait ~7 s for it (#735). Not awaited:
+            # startup and /health must not depend on it.
+            app.state.stt_warm_task = asyncio.create_task(adapter.warm())
 
     # H-03: LIVE skill registry with OCR/Vision providers.
     ocr_provider = OCRProvider(breaker=app.state.breakers.get("vision"))
@@ -430,6 +435,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+    warm = getattr(app.state, "stt_warm_task", None)
+    if warm is not None and not warm.done():
+        warm.cancel()
     if hasattr(app.state, "watchdog_task"):
         app.state.watchdog_task.cancel()
         try:
