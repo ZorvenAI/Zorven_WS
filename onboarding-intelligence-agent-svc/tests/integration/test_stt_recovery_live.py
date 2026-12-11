@@ -28,7 +28,6 @@ import pytest
 import redis as redis_sync
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from google.api_core.exceptions import GoogleAPIError
 from structlog.testing import capture_logs
 
 from app.cache.redis_manager import TenantKeys
@@ -118,6 +117,18 @@ def _adapter(key: Path, breaker: CircuitBreaker) -> GoogleSTTAdapter:
     return GoogleSTTAdapter(project=PROJECT, credentials_path=str(key), breaker=breaker)
 
 
+def _described(error: BaseException | None) -> str:
+    """How the worker logs an error, so a cause can be matched to its line."""
+    return f"{type(error).__name__}: {error}"
+
+
+def _last_worker_error(logs: list[dict]) -> str:
+    """The error the last Google stream died with, as the worker logged it."""
+    errors = [e["error"] for e in logs if e["event"] == "stt_worker_error"]
+    assert errors, "no stream failed"
+    return errors[-1]
+
+
 async def test_refused_webm_stream_backs_off_and_gives_up(unregistered_key):
     breaker = _trips_on_one_failure()
     adapter = _adapter(unregistered_key, breaker)
@@ -135,7 +146,7 @@ async def test_refused_webm_stream_backs_off_and_gives_up(unregistered_key):
     # open a fresh stream, the same loop one level up.
     assert raised.value.resync is False
     assert raised.value.retries_exhausted is True
-    assert isinstance(raised.value.__cause__, GoogleAPIError)
+    assert _last_worker_error(logs) == _described(raised.value.__cause__)
     # The first stream plus one per backoff step, then stop.
     assert events.count("stt_worker_stream_opened") == MAX_FAILED_RECOVERIES + 1
     assert events.count("stt_container_recovery_gave_up") == 1
@@ -162,7 +173,7 @@ async def test_audio_ending_during_a_backoff_is_still_a_failure(unregistered_key
     events = [entry["event"] for entry in logs]
     assert "stt_container_recovery_gave_up" not in events  # ended first
     assert raised.value.retries_exhausted is False
-    assert isinstance(raised.value.__cause__, GoogleAPIError)
+    assert _last_worker_error(logs) == _described(raised.value.__cause__)
     assert breaker.state is State.OPEN
 
 
