@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 
 import pytest
-from django.test import override_settings
+from django.test import TestCase, override_settings
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -137,9 +137,14 @@ def _dispute(
 
 
 def _edit(user, tenant, row, value, **body):  # noqa: F811
-    return client_for(user, tenant).post(
-        f"{PROVENANCE}{row.pk}/edit/", {"final_value": value, **body}, format="json"
-    )
+    # The golden candidate is queued on commit (#733); run those callbacks as
+    # a real commit would.
+    with TestCase.captureOnCommitCallbacks(execute=True):
+        return client_for(user, tenant).post(
+            f"{PROVENANCE}{row.pk}/edit/",
+            {"final_value": value, **body},
+            format="json",
+        )
 
 
 # ── a pick ────────────────────────────────────────────────────────────

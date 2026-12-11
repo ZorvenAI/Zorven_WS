@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 from django.db import IntegrityError, transaction
-from django.test import override_settings
+from django.test import TestCase, override_settings
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -429,7 +429,10 @@ def test_only_extracted_edits_feed_the_golden_dataset(public_tenant, oia_stub, o
     eager = app.conf.task_always_eager
     app.conf.task_always_eager = True
     try:
-        with override_settings(OIA_SERVICE_URL=url):
+        # The candidate is queued on commit (#733).
+        with override_settings(OIA_SERVICE_URL=url), TestCase.captureOnCommitCallbacks(
+            execute=True
+        ):
             resp = client_for(admin, public_tenant).post(
                 f"{PROVENANCE}{row.pk}/edit/",
                 {"final_value": "Admin's own words"},

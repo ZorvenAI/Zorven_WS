@@ -220,7 +220,8 @@ Pipeline apps (`data_ingestion/`, `media_curation/`, `rag_index/`) use **Pydanti
 - **`POST /onboarding/provenance/{id}/edit/` validates `final_value`** with `validate_company_field` (`onboarding/serializers.py`): the same rules as a PATCH to `/companies/` (`OnboardingFieldShapesMixin` for the seven JSON fields, the model field's own rules for text). The review card and the wizard share their budget and sales-channel parse/serialise helpers in `src/lib/structured-fields.ts`; keep both callers on it.
 - **Review-screen edits write `Company` only for Admins** (#719): the edit endpoint sets `FieldProvenance.final_value` and, when the reviewer is a tenant Admin (the role `PATCH /companies/` needs), the same field on `Company` in one transaction (`_write_reviewed_value`). An Editor's edit stays on the review row, and the written-only contract fields (`signatory_email`, `billing_contact_email`, `registration_number`) are never written. So a reviewed value is not always in the profile.
 - **Reviewed values are protected in Django too (PG-06):** `patch_company_fields` (OIA's write path) locks the company row and skips any field whose `Company` row is `EDITED`, `CONFIRMED` or `CONFLICT`, listing them in `protected_fields`.
-- **An open `CONFLICT` stays open (#723, #725):** OIA treats it as protected and doesn't raise it again; the run summary names it in `open_conflicts`. The bulk-provenance endpoint never resets it to `PENDING` or changes its values. A `CONFLICT` record for it instead adds the value to `FieldProvenance.conflict_candidates` (up to 5, no duplicates, replaced when a new dispute opens). The review card shows the candidates, and "Use this value" goes through the normal `edit` action.
+- **An open `CONFLICT` stays open (#723, #725):** OIA treats it as protected and doesn't raise it again; the run summary names it in `open_conflicts`. The bulk-provenance endpoint never resets it to `PENDING` or changes its values. A `CONFLICT` record for it instead adds the value to `FieldProvenance.conflict_candidates` (up to 5, no duplicates, replaced when a new dispute opens). The review card shows the candidates, and "Use this value" goes through the normal `edit` action with `from_candidate: true` (#728). The server checks that the value really is a current candidate (409 if not), records EVT-109 as `PICK` with distance 0, and sends no golden candidate. A typed edit, even of a candidate's text, is still an `EDIT`.
+- **Golden-dataset candidates go out after the edit commits (#733):** `edit` registers `_queue_golden_candidate` with `db_transaction.on_commit`, so a rolled-back edit sends nothing and a broker outage only logs `golden_candidate_not_queued` (never the values). In tests, an edit that should reach the OIA stub must run inside `TestCase.captureOnCommitCallbacks(execute=True)`, because pytest-django's transaction never commits.
 
 ### Service-to-Service Authentication
 
@@ -326,6 +327,28 @@ with transaction.atomic():
     job = AnalysisJob.objects.select_for_update().get(job_id=job_id)
     job.save(update_fields=update_fields)
 ```
+
+### Celery Sends From a Request Path
+
+A `.delay()` inside a request blocks that request on Redis, and inside an `atomic` block it also holds the locks. Measured with Redis down (#733):
+- A task that stores its result waits about 19 s reconnecting to the result backend, then raises. That rolls back the transaction, and the user gets a 500.
+- With `ignore_result=True`, a refused connection fails in about 0.6 s.
+- A broker that drops packets (an unreachable Memorystore IP) blocks on the OS connect timeout, for minutes, because the pooled connection has no socket timeout.
+
+For best-effort work, follow `_queue_golden_candidate` in `apps/onboarding/views.py`:
+- send from `db_transaction.on_commit`;
+- set `ignore_result=True` on the task if nothing reads its result;
+- send over a connection with short socket timeouts;
+- catch and log every exception.
+
+```python
+with app.connection_for_write(
+    transport_options={"socket_connect_timeout": 1, "socket_timeout": 1}
+) as conn:
+    task.apply_async(kwargs=..., connection=conn, retry_policy={"max_retries": 1})
+```
+
+Don't set those timeouts in the global broker settings: the worker's long-polling reads would break. `retry=False` doesn't help, because it skips Celery's short retry policy and falls through to kombu's 4 s connect loop. EVT-109/101 (`events.py`), `process` (`dispatch_process`) and `stop` (`trigger_recording_summary`) still send inline.
 
 ### Frontend — Route Protection and API Calls
 
@@ -479,6 +502,7 @@ Conventional commits: `feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`
 ## Testing Boundaries
 
 - **Kafka**: Mocked at import time via `sys.modules` in `conftest.py`
+- **Celery broker in tests**: Celery reads `CELERY_BROKER_URL` and `CELERY_RESULT_BACKEND` from `os.environ` ahead of `app.conf`, so `app.conf.broker_url = ...` is silently ignored. To point a test at a dead broker, set those env vars with `monkeypatch` and drop Celery's cached pools (see the `broker_down` fixture in `apps/onboarding/tests/test_golden_dispatch.py`). Compare the host and port, not `as_uri()`, which masks a configured password as `:**@`.
 - **Gemini AI**: Falls back to mock data when `GOOGLE_API_KEY` is absent
 - **GCS**: Mocked via `unittest.mock.patch`, but some tests (signed URLs in `onboarding/tests/test_file_browser.py`, `generate_onboarding_pdf` in `onboarding/tests/test_views.py`) still need Application Default Credentials locally. If they fail with "Reauthentication is needed", run `gcloud auth application-default login`; `gcloud auth login` is a separate credential and doesn't fix them.
 - **Email**: Redirected to `locmem.EmailBackend` (autouse fixture)

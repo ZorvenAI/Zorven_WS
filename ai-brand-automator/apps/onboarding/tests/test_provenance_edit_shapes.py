@@ -16,7 +16,7 @@ import logging
 from decimal import Decimal
 
 import pytest
-from django.test import override_settings
+from django.test import TestCase, override_settings
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -51,9 +51,12 @@ def _row(tenant, field_name, extracted_value):
 
 
 def _edit(admin, tenant, row, value):
-    return client_for(admin, tenant).post(
-        f"{PROVENANCE}{row.pk}/edit/", {"final_value": value}, format="json"
-    )
+    # The golden candidate is queued on commit (#733); run those callbacks as
+    # a real commit would.
+    with TestCase.captureOnCommitCallbacks(execute=True):
+        return client_for(admin, tenant).post(
+            f"{PROVENANCE}{row.pk}/edit/", {"final_value": value}, format="json"
+        )
 
 
 # ── budget ──────────────────────────────────────────────────────────

@@ -175,7 +175,10 @@ def dispatch_process(
     logger.info("Process dispatched for session %s, job_id=%s", session_id, job_id)
 
 
-@shared_task(bind=True, max_retries=3, default_retry_delay=30)
+# ignore_result (#733): nothing reads this task's result, and storing one made
+# every send wait on the result backend: ~19 s of reconnects, then an error,
+# when Redis was down.
+@shared_task(bind=True, max_retries=3, default_retry_delay=30, ignore_result=True)
 def emit_golden_candidate(
     self,
     *,

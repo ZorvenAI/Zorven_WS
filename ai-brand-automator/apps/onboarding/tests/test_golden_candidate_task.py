@@ -10,6 +10,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import pytest
+from django.test import TestCase
 from django.contrib.auth.models import User
 from rest_framework.test import APIClient
 
@@ -87,7 +88,7 @@ class TestEmitGoldenCandidateTask:
 
 
 class TestEditActionWiring:
-    @patch("apps.onboarding.tasks.emit_golden_candidate.delay")
+    @patch("apps.onboarding.tasks.emit_golden_candidate.apply_async")
     def test_edit_action_triggers_golden_candidate(self, mock_delay, public_tenant):
         user, client = _admin(public_tenant)
         row = make_provenance(
@@ -97,23 +98,25 @@ class TestEditActionWiring:
             classification=FieldClassification.KEY,
         )
 
-        response = client.post(
-            f"{PROVENANCE}{row.pk}/edit/",
-            {"final_value": "Acme Limited"},
-            format="json",
-        )
+        # The candidate is queued on commit (#733).
+        with TestCase.captureOnCommitCallbacks(execute=True):
+            response = client.post(
+                f"{PROVENANCE}{row.pk}/edit/",
+                {"final_value": "Acme Limited"},
+                format="json",
+            )
 
         assert response.status_code == 200
         mock_delay.assert_called_once()
 
-        call_kwargs = mock_delay.call_args.kwargs
+        call_kwargs = mock_delay.call_args.kwargs["kwargs"]
         assert call_kwargs["field_name"] == "legal_name"
         assert call_kwargs["extracted_value"] == "Acme Ltd"
         assert call_kwargs["admin_final_value"] == "Acme Limited"
         assert call_kwargs["classification"] == "KEY"
         assert 0 < call_kwargs["edit_distance"] <= 1.0
 
-    @patch("apps.onboarding.tasks.emit_golden_candidate.delay")
+    @patch("apps.onboarding.tasks.emit_golden_candidate.apply_async")
     def test_confirm_action_does_not_trigger(self, mock_delay, public_tenant):
         user, client = _admin(public_tenant)
         row = make_provenance(
@@ -130,7 +133,7 @@ class TestEditActionWiring:
 
 
 class TestEditDistanceNormalization:
-    @patch("apps.onboarding.tasks.emit_golden_candidate.delay")
+    @patch("apps.onboarding.tasks.emit_golden_candidate.apply_async")
     def test_edit_distance_normalized(self, mock_delay, public_tenant):
         """Raw Levenshtein int → normalized float [0,1]."""
         user, client = _admin(public_tenant)
@@ -140,13 +143,14 @@ class TestEditDistanceNormalization:
             classification=FieldClassification.SECONDARY,
         )
 
-        client.post(
-            f"{PROVENANCE}{row.pk}/edit/",
-            {"final_value": "xyz"},
-            format="json",
-        )
+        with TestCase.captureOnCommitCallbacks(execute=True):
+            client.post(
+                f"{PROVENANCE}{row.pk}/edit/",
+                {"final_value": "xyz"},
+                format="json",
+            )
 
-        call_kwargs = mock_delay.call_args.kwargs
+        call_kwargs = mock_delay.call_args.kwargs["kwargs"]
         assert 0 < call_kwargs["edit_distance"] <= 1.0
         assert call_kwargs["edit_distance"] == 1.0
 
