@@ -1,29 +1,38 @@
 """A WebM stream Google refuses is not reopened on every chunk (#734).
 
 Real Google STT v2, real gRPC. A freshly generated, unregistered
-service-account key makes every stream fail inside its worker with
-``Unauthenticated: 401`` — the same path as expired ADC in the issue — with
-no credentials of ours involved. The audio is the MediaRecorder fixture,
-paced the way the browser sends it (20 s of audio, ~104 bytes per 20 ms).
+service-account key makes every stream fail inside its worker — usually
+``Unauthenticated: 401``, the same path as expired ADC in the issue, though
+Google has also answered with a 500 — with no credentials of ours involved.
+The audio is the MediaRecorder fixture, paced the way the browser sends it
+(20 s of audio, ~104 bytes per 20 ms).
 
-Before the fix this opened ~337 streams over the 20 s. Needs outbound
-HTTPS to Google; without it the test fails rather than skips.
+Before the fix this opened ~383 streams over the 20 s.
+
+Needs HTTPS to Google. Without it these skip, or fail when
+``OIA_TEST_GOOGLE_STT`` is set (as for the rollover suite).
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
+import os
+import socket as net
 import time
 from pathlib import Path
 from typing import AsyncIterator
 
 import pytest
+import redis as redis_sync
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from google.api_core.exceptions import GoogleAPIError
 from structlog.testing import capture_logs
 
-from app.circuit_breaker.breaker import BreakerRegistry
+from app.cache.redis_manager import TenantKeys
+from app.circuit_breaker.breaker import BreakerRegistry, CircuitBreaker, State
 from app.providers.stt import (
     DEPENDENCY,
     MAX_FAILED_RECOVERIES,
@@ -31,10 +40,33 @@ from app.providers.stt import (
     STTUnavailable,
 )
 
+from tests.conftest import REDIS_URL, redis_available
+from tests.test_ws_handshake import (  # noqa: F401 - fixtures used by name
+    client,
+    django_stub,
+    live_company,
+    open_socket,
+)
+
 pytestmark = pytest.mark.integration
 
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "mediarecorder_20s.webm"
+FIXTURE_S = 20.0
 TIMESLICE_S = 0.02
+PROJECT = "oia-test-unregistered"
+#: The tenant the handshake stub authorises.
+TENANT = "t-1"
+
+
+@pytest.fixture(autouse=True)
+def _google_reachable() -> None:
+    try:
+        net.create_connection(("oauth2.googleapis.com", 443), timeout=3).close()
+    except OSError as exc:
+        reason = f"Google is unreachable: {exc}"
+        if os.environ.get("OIA_TEST_GOOGLE_STT"):
+            pytest.fail(f"OIA_TEST_GOOGLE_STT set but {reason}")
+        pytest.skip(reason)
 
 
 @pytest.fixture
@@ -50,10 +82,10 @@ def unregistered_key(tmp_path: Path) -> Path:
         json.dumps(
             {
                 "type": "service_account",
-                "project_id": "oia-test-unregistered",
+                "project_id": PROJECT,
                 "private_key_id": "0" * 40,
                 "private_key": pem,
-                "client_email": "nobody@oia-test-unregistered.iam.gserviceaccount.com",
+                "client_email": f"nobody@{PROJECT}.iam.gserviceaccount.com",
                 "client_id": "1",
                 "token_uri": "https://oauth2.googleapis.com/token",
             }
@@ -62,40 +94,142 @@ def unregistered_key(tmp_path: Path) -> Path:
     return path
 
 
-async def _browser_paced(data: bytes) -> AsyncIterator[bytes]:
-    per_chunk = max(1, round(len(data) / 20 * TIMESLICE_S))  # fixture is 20 s
-    for i in range(0, len(data), per_chunk):
-        yield data[i : i + per_chunk]
+def _trips_on_one_failure() -> CircuitBreaker:
+    """The real STT breaker, opening on its first failure, so whether the
+    adapter counted one is visible through its public state."""
+    config = BreakerRegistry().get(DEPENDENCY).config
+    return CircuitBreaker(dataclasses.replace(config, failure_threshold=1))
+
+
+def _chunks(seconds: float = FIXTURE_S) -> list[bytes]:
+    data = FIXTURE.read_bytes()
+    per_chunk = max(1, round(len(data) / FIXTURE_S * TIMESLICE_S))
+    count = int(seconds / TIMESLICE_S)
+    return [data[i : i + per_chunk] for i in range(0, len(data), per_chunk)][:count]
+
+
+async def _browser_paced(chunks: list[bytes]) -> AsyncIterator[bytes]:
+    for chunk in chunks:
+        yield chunk
         await asyncio.sleep(TIMESLICE_S)
 
 
+def _adapter(key: Path, breaker: CircuitBreaker) -> GoogleSTTAdapter:
+    return GoogleSTTAdapter(project=PROJECT, credentials_path=str(key), breaker=breaker)
+
+
 async def test_refused_webm_stream_backs_off_and_gives_up(unregistered_key):
-    breaker = BreakerRegistry().get(DEPENDENCY)
-    breaker.reset()
-    adapter = GoogleSTTAdapter(
-        project="oia-test-unregistered",
-        credentials_path=str(unregistered_key),
-        breaker=breaker,
-    )
+    breaker = _trips_on_one_failure()
+    adapter = _adapter(unregistered_key, breaker)
 
     started = time.monotonic()
     with capture_logs() as logs, pytest.raises(STTUnavailable) as raised:
         async for _ in adapter.stream(
-            _browser_paced(FIXTURE.read_bytes()), codec="webm-opus", sample_rate=48000
+            _browser_paced(_chunks()), codec="webm-opus", sample_rate=48000
         ):
             pass
     took = time.monotonic() - started
     events = [entry["event"] for entry in logs]
 
     # Not a resync: that would have the browser restart its recorder and
-    # open a fresh stream — the same loop one level up.
+    # open a fresh stream, the same loop one level up.
     assert raised.value.resync is False
-    assert type(raised.value.__cause__).__name__ == "Unauthenticated"
-    # The first stream plus one restart per backoff step, then stop.
+    assert raised.value.retries_exhausted is True
+    assert isinstance(raised.value.__cause__, GoogleAPIError)
+    # The first stream plus one per backoff step, then stop.
     assert events.count("stt_worker_stream_opened") == MAX_FAILED_RECOVERIES + 1
     assert events.count("stt_container_recovery_gave_up") == 1
     # Well before the 20 s of audio ran out.
     assert took < 12, f"gave up after {took:.1f} s"
-    # Counted against the breaker, so repeated sessions open it.
-    assert len(breaker._failures) == 1
+    assert breaker.state is State.OPEN
+
+
+async def test_audio_ending_during_a_backoff_is_still_a_failure(unregistered_key):
+    """Review of #742: a meeting that stopped while the adapter was waiting to
+    retry a refused stream returned cleanly, and the breaker recorded a
+    success for it. Short refused sessions then never tripped it."""
+    breaker = _trips_on_one_failure()
+    adapter = _adapter(unregistered_key, breaker)
+
+    with capture_logs() as logs, pytest.raises(STTUnavailable) as raised:
+        async for _ in adapter.stream(
+            _browser_paced(_chunks(seconds=1.5)),
+            codec="webm-opus",
+            sample_rate=48000,
+        ):
+            pass
+
+    events = [entry["event"] for entry in logs]
+    assert "stt_container_recovery_gave_up" not in events  # ended first
+    assert raised.value.retries_exhausted is False
+    assert isinstance(raised.value.__cause__, GoogleAPIError)
+    assert breaker.state is State.OPEN
+
+
+# ── Over a real socket ──────────────────────────────────────────────
+
+
+@pytest.fixture
+def redis_client():
+    if not redis_available():
+        pytest.skip("Redis is not running on localhost:6379")
+    conn = redis_sync.from_url(REDIS_URL, decode_responses=True)
+    yield conn
+    conn.close()
+
+
+def _wait_for(probe, timeout: float = 30.0):
+    """Poll an effect rather than sleep a fixed time (see the markers suite)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        seen = probe()
+        if seen:
+            return seen
+        time.sleep(0.1)
+    return probe()
+
+
+def test_a_session_whose_credentials_are_refused_degrades_visibly(
+    client, django_stub, redis_client, unregistered_key  # noqa: F811
+):
+    """Review of #742: when the adapter gives up on an auth cause, ws.py took
+    its silent auth branch — no RECORD_ONLY, no ERR-07, no recovery probe —
+    so live transcription stopped for the rest of the meeting, unannounced,
+    even after the credentials were renewed."""
+    breaker = client.app.state.breakers.get(DEPENDENCY)
     breaker.reset()
+    client.app.state.stt = _adapter(unregistered_key, breaker)
+    django_stub["body"] = {"approved": True, "questionnaire_status": "APPROVED"}
+    sid = f"stt-734-{int(time.time() * 1000) % 100000}"
+    keys = TenantKeys(TENANT)
+
+    def err_07():
+        frames = redis_client.lrange(keys.live_frames(sid), 0, -1) or []
+        return [f for f in map(json.loads, frames) if f.get("code") == "ERR-07"]
+
+    try:
+        with open_socket(client, session_id=sid) as socket:
+            socket.send_text(
+                json.dumps(
+                    {
+                        "type": "start",
+                        "recording_id": "rec-734",
+                        "codec": "audio/webm;codecs=opus",
+                        "sample_rate": 48000,
+                    }
+                )
+            )
+            for chunk in _chunks():
+                socket.send_bytes(chunk)
+                time.sleep(TIMESLICE_S)
+                if err_07():
+                    break
+            frames = _wait_for(err_07)
+            mode = redis_client.hget(keys.session(sid), "mode")
+    finally:
+        breaker.reset()
+        redis_client.delete(keys.live_frames(sid), keys.session(sid))
+
+    assert frames, "no ERR-07: the auth branch swallowed the give-up"
+    assert frames[0]["recoverable"] is True
+    assert mode == "RECORD_ONLY"
