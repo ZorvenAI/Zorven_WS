@@ -103,7 +103,11 @@ def broker_down(request):
         eager = app.conf.task_always_eager
         app.conf.task_always_eager = False
         reset()
-        assert app.connection_for_write().as_uri() == url
+        # Host and port, not the URI: as_uri() masks a configured broker
+        # password (CI sets one) as ":**@".
+        conn = app.connection_for_write()
+        target = url.split("//", 1)[1].rsplit("/", 1)[0]
+        assert f"{conn.hostname}:{conn.port}" == target
         assert app.conf.result_backend == url
         try:
             yield url
