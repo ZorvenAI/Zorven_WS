@@ -39,6 +39,50 @@ OVERLAP_S = 5.0
 #: session falls back to a resync. MediaRecorder writes one every ~120 ms.
 JOIN_WAIT_S = 10.0
 
+#: A container stream that dies sooner than this after it started, having
+#: transcribed nothing, counts as a failed restart (#734). One that ran
+#: longer, or produced a result, was a working stream that ended.
+RECOVERY_MIN_LIFE_S = 10.0
+#: Waits before each restart that follows a failed one. Their count is how
+#: many failed restarts are tolerated before the session gives up.
+RECOVERY_BACKOFF_S: tuple[float, ...] = (0.5, 1.0, 2.0)
+MAX_FAILED_RECOVERIES = len(RECOVERY_BACKOFF_S)
+
+
+class _RecoveryBudget:
+    """How often a dead container stream may be replaced (#734).
+
+    Without it, a stream Google refuses outright (expired credentials, an
+    outage) was reopened on every chunk with a clean join point, ~10 a
+    second, for the rest of the meeting. Pure: the caller passes the clock.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_life_s: float = RECOVERY_MIN_LIFE_S,
+        backoff_s: tuple[float, ...] = RECOVERY_BACKOFF_S,
+    ) -> None:
+        self._min_life_s = min_life_s
+        self._backoff_s = backoff_s
+        self.failed = 0
+        self._not_before = 0.0
+
+    def worker_died(self, *, lived_s: float, produced: bool, now: float) -> bool:
+        """Record one dead worker. False means stop restarting."""
+        if produced or lived_s >= self._min_life_s:
+            self.failed = 0
+            self._not_before = now
+            return True
+        self.failed += 1
+        if self.failed > len(self._backoff_s):
+            return False
+        self._not_before = now + self._backoff_s[self.failed - 1]
+        return True
+
+    def may_restart(self, now: float) -> bool:
+        return now >= self._not_before
+
 
 class STTUnavailable(Exception):
     """Speech-to-text could not be performed. Carries the operator-facing reason."""
@@ -332,6 +376,19 @@ class GoogleSTTAdapter(STTAdapter):
         rolling_over = False
         overlap_started_at = 0.0
 
+        # Container recovery bookkeeping (#734): when the current worker
+        # started, whether anything has been transcribed since, and whether
+        # its death has been counted (the dead-worker branch runs on every
+        # chunk until a replacement starts).
+        budget = _RecoveryBudget()
+        worker_started_at = session_start
+        produced = False
+        death_counted = False
+        # A worker's error can reach result_q before its task reports done.
+        # For containers it is held here for the dead-worker branch, rather
+        # than raised from the drain at the bottom of the loop (#734).
+        deferred_exc: Exception | None = None
+
         def opening(chunk: bytes, arrived: float) -> tuple[list[bytes], float] | None:
             """First bytes and offset for a stream starting with this chunk,
             or None when it can't start cleanly yet (try the next chunk)."""
@@ -377,13 +434,17 @@ class GoogleSTTAdapter(STTAdapter):
                     try:
                         async for r in self._drain_q(result_q, seen):
                             last_result_at = time.monotonic()
+                            produced = True
                             yield r
                     except Exception as _de:
                         drain_exc = _de
 
-                    exc = drain_exc or (
-                        task.exception() if not task.cancelled() else None
+                    exc = (
+                        drain_exc
+                        or deferred_exc
+                        or (task.exception() if not task.cancelled() else None)
                     )
+                    deferred_exc = None
 
                     if (
                         rolling_over
@@ -399,6 +460,8 @@ class GoogleSTTAdapter(STTAdapter):
                         overlap_task = overlap_feed = None
                         rolling_over = False
                         stream_start = overlap_started_at
+                        worker_started_at = overlap_started_at
+                        produced = death_counted = False
                         logger.info(
                             "stt_rollover_completed_early",
                             error=type(exc).__name__ if exc else None,
@@ -406,14 +469,42 @@ class GoogleSTTAdapter(STTAdapter):
                         continue
 
                     if container:
+                        # Count this worker's death once (#734). A stream that
+                        # ran a while or transcribed something ended; one that
+                        # died at once was refused, and replacing it on every
+                        # chunk only hammers STT.
+                        if not death_counted:
+                            death_counted = True
+                            if not budget.worker_died(
+                                lived_s=arrived - worker_started_at,
+                                produced=produced,
+                                now=arrived,
+                            ):
+                                logger.warning(
+                                    "stt_container_recovery_gave_up",
+                                    failed_restarts=budget.failed - 1,
+                                    error=type(exc).__name__ if exc else None,
+                                )
+                                raise STTUnavailable(
+                                    "Live transcription interrupted. "
+                                    "Recording continues."
+                                ) from exc
+                        if not budget.may_restart(arrived):
+                            # Backing off: don't queue audio for the dead
+                            # worker meanwhile. The recording keeps it.
+                            current_feed = asyncio.Queue()
+                            continue
                         first = opening(chunk, arrived)
                         if first is not None:
                             logger.info(
                                 "stt_container_rollover_recovery",
                                 elapsed_s=round(elapsed, 1),
+                                failed_restarts=budget.failed,
                             )
                             current_feed, task = start_worker(*first)
                             stream_start = time.monotonic()
+                            worker_started_at = stream_start
+                            produced = death_counted = False
                             join_wait_since = None
                             continue
                         # No clean join point yet (between a recorder's
@@ -465,13 +556,25 @@ class GoogleSTTAdapter(STTAdapter):
                         overlap_task = None
                         rolling_over = False
                         stream_start = time.monotonic()
+                        worker_started_at = overlap_started_at
+                        produced = death_counted = False
                         logger.info("stt_rollover_completed")
 
                 drained = False
-                async for r in self._drain_q(result_q, seen):
-                    drained = True
-                    last_result_at = time.monotonic()
-                    yield r
+                try:
+                    async for r in self._drain_q(result_q, seen):
+                        drained = True
+                        produced = True
+                        last_result_at = time.monotonic()
+                        yield r
+                except Exception as _de:
+                    if not container:
+                        raise
+                    # The worker has posted its error but its task isn't done
+                    # yet. Leave it to the dead-worker branch on the next
+                    # chunk, which may restart; raising here ended the session
+                    # on whichever side of that race we landed (#734).
+                    deferred_exc = _de
 
                 # Only mark the stream stale when the transport itself is
                 # dead — audio has stopped flowing AND no results arrived.
@@ -502,6 +605,10 @@ class GoogleSTTAdapter(STTAdapter):
 
             async for r in self._drain_q(result_q, seen):
                 yield r
+            if deferred_exc is not None:
+                # Audio ended before a chunk could act on the worker's error:
+                # still a failure, as it was before the error was deferred.
+                raise deferred_exc
 
         finally:
             for t in [task, overlap_task]:
