@@ -1694,19 +1694,31 @@ class FieldProvenanceViewSet(
         return Response(self.get_serializer(row).data)
 
 
+_SEND_SOCKET_TIMEOUTS = {"socket_connect_timeout": 1, "socket_timeout": 1}
+
+
 def _queue_golden_candidate(candidate: dict) -> None:
     """Send a golden-dataset candidate to Celery; log, never raise (#733).
 
     Runs from ``on_commit``, after the edit is saved and the row lock is
-    released. The task ignores its result, so this touches only the broker;
-    with the broker down Celery's own short publish retry fails it in under
-    a second. The candidate is then lost (#733 D-2): the log names the field
-    and the error type, never the values, which are the reviewer's words.
+    released, but still inside the reviewer's request, so the send is bounded:
+    the task ignores its result (no result-backend wait), and it goes over its
+    own connection with 1 s socket timeouts and one retry. The app's pooled
+    connection has no socket timeout, so a broker that drops packets rather
+    than refusing them would hold the request for the OS connect timeout
+    (minutes) on every attempt. Measured: ~0.6 s refused, ~2 s black-holed.
+
+    A failed send loses the candidate (#733 D-2): the log names the field and
+    the error type, never the values, which are the reviewer's words.
     """
+    from brand_automator.celery import app
     from apps.onboarding.tasks import emit_golden_candidate
 
     try:
-        emit_golden_candidate.delay(**candidate)
+        with app.connection_for_write(transport_options=_SEND_SOCKET_TIMEOUTS) as c:
+            emit_golden_candidate.apply_async(
+                kwargs=candidate, connection=c, retry_policy={"max_retries": 1}
+            )
     except Exception as exc:  # noqa: BLE001 - any broker failure, by design
         logger.warning(
             "golden_candidate_not_queued field=%s error=%s",

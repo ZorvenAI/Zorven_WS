@@ -88,7 +88,7 @@ class TestEmitGoldenCandidateTask:
 
 
 class TestEditActionWiring:
-    @patch("apps.onboarding.tasks.emit_golden_candidate.delay")
+    @patch("apps.onboarding.tasks.emit_golden_candidate.apply_async")
     def test_edit_action_triggers_golden_candidate(self, mock_delay, public_tenant):
         user, client = _admin(public_tenant)
         row = make_provenance(
@@ -109,14 +109,14 @@ class TestEditActionWiring:
         assert response.status_code == 200
         mock_delay.assert_called_once()
 
-        call_kwargs = mock_delay.call_args.kwargs
+        call_kwargs = mock_delay.call_args.kwargs["kwargs"]
         assert call_kwargs["field_name"] == "legal_name"
         assert call_kwargs["extracted_value"] == "Acme Ltd"
         assert call_kwargs["admin_final_value"] == "Acme Limited"
         assert call_kwargs["classification"] == "KEY"
         assert 0 < call_kwargs["edit_distance"] <= 1.0
 
-    @patch("apps.onboarding.tasks.emit_golden_candidate.delay")
+    @patch("apps.onboarding.tasks.emit_golden_candidate.apply_async")
     def test_confirm_action_does_not_trigger(self, mock_delay, public_tenant):
         user, client = _admin(public_tenant)
         row = make_provenance(
@@ -133,7 +133,7 @@ class TestEditActionWiring:
 
 
 class TestEditDistanceNormalization:
-    @patch("apps.onboarding.tasks.emit_golden_candidate.delay")
+    @patch("apps.onboarding.tasks.emit_golden_candidate.apply_async")
     def test_edit_distance_normalized(self, mock_delay, public_tenant):
         """Raw Levenshtein int → normalized float [0,1]."""
         user, client = _admin(public_tenant)
@@ -150,7 +150,7 @@ class TestEditDistanceNormalization:
                 format="json",
             )
 
-        call_kwargs = mock_delay.call_args.kwargs
+        call_kwargs = mock_delay.call_args.kwargs["kwargs"]
         assert 0 < call_kwargs["edit_distance"] <= 1.0
         assert call_kwargs["edit_distance"] == 1.0
 

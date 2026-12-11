@@ -25,8 +25,6 @@ from apps.onboarding.models import ProvenanceStatus
 from apps.onboarding.tests.factories import make_provenance
 from apps.onboarding.tests.test_candidate_pick import _dispute
 from apps.onboarding.tests.test_field_extraction_internal import (  # noqa: F401
-    PROVENANCE_BULK_URL,
-    _service_client,
     company,
     session,
     tenant,
@@ -72,9 +70,17 @@ def _closed_port() -> int:
         return s.getsockname()[1]
 
 
-@pytest.fixture
-def broker_down(monkeypatch):
-    """Point Celery's broker and result backend at a closed port.
+# A closed local port refuses at once; 10.255.255.1 (non-routable) drops the
+# SYN, as an unreachable Memorystore IP would, so a connect waits on timeouts.
+BROKER_FAILURES = {
+    "refused": lambda: f"redis://127.0.0.1:{_closed_port()}/0",
+    "black_holed": lambda: "redis://10.255.255.1:6379/0",
+}
+
+
+@pytest.fixture(params=sorted(BROKER_FAILURES))
+def broker_down(request):
+    """Point Celery's broker and result backend at a dead address.
 
     Through the environment: Celery reads ``CELERY_BROKER_URL`` and
     ``CELERY_RESULT_BACKEND`` from it ahead of every other source, so this
@@ -89,20 +95,21 @@ def broker_down(monkeypatch):
         app.amqp._producer_pool = None
         app._local.__dict__.pop("backend", None)
 
-    url = f"redis://127.0.0.1:{_closed_port()}/0"
-    monkeypatch.setenv("CELERY_BROKER_URL", url)
-    monkeypatch.setenv("CELERY_RESULT_BACKEND", url)
-    eager = app.conf.task_always_eager
-    app.conf.task_always_eager = False
-    reset()
-    assert app.connection_for_write().as_uri() == url
-    assert app.conf.result_backend == url
-    try:
-        yield url
-    finally:
-        app.conf.task_always_eager = eager
-        monkeypatch.undo()
+    url = BROKER_FAILURES[request.param]()
+    # Its own MonkeyPatch, so tearing down undoes only these two variables.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("CELERY_BROKER_URL", url)
+        mp.setenv("CELERY_RESULT_BACKEND", url)
+        eager = app.conf.task_always_eager
+        app.conf.task_always_eager = False
         reset()
+        assert app.connection_for_write().as_uri() == url
+        assert app.conf.result_backend == url
+        try:
+            yield url
+        finally:
+            app.conf.task_always_eager = eager
+    reset()
 
 
 def _edit(user, tenant, row, value, **body):  # noqa: F811
@@ -140,7 +147,8 @@ def test_an_edit_is_kept_when_the_broker_is_down(
 
         # What the request spends on the send once the edit has committed;
         # timed apart from the request itself, whose DB round trips vary.
-        # Before #733 this was ~19 s of result-store reconnects, then a 500.
+        # Before #733: ~19 s of result-store reconnects then a 500 (refused),
+        # or minutes per attempt (black-holed). Now ~0.6 s / ~2 s.
         started = time.monotonic()
         for callback in queued:
             callback()  # must not raise
@@ -161,7 +169,7 @@ def test_an_edit_is_kept_when_the_broker_is_down(
     # The field is named, the values are not (they're the reviewer's words).
     assert FIELD in warning.getMessage()
     assert "roast" not in warning.getMessage()
-    assert elapsed < 3, f"the send waited {elapsed:.1f}s on a dead broker"
+    assert elapsed < 4, f"the send waited {elapsed:.1f}s on a dead broker"
 
 
 # ── nothing leaves before the edit commits ────────────────────────────
