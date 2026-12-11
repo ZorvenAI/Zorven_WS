@@ -77,6 +77,15 @@ After commit the row lock is gone, but the request would still wait out
 > for the 4 s `broker_connection_timeout`. So the send keeps `.delay()`
 > with Celery's default publish retry, and the fast failure comes from
 > `ignore_result`.
+>
+> **Amended after review.** That holds only for a broker that *refuses*.
+> One that drops packets (an unreachable Memorystore IP) left the send
+> blocked on the OS connect timeout per attempt: still hung after 45 s
+> against `10.255.255.1`. The pooled connection has no socket timeout. The
+> send now uses its own connection with `socket_connect_timeout` and
+> `socket_timeout` of 1 s and `retry_policy={"max_retries": 1}`: ~2 s
+> black-holed, ~0.6 s refused. The global broker settings are unchanged,
+> because the worker's long-polling reads must not time out at 1 s.
 
 ### What this does not deliver
 
