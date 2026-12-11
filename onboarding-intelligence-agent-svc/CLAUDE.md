@@ -153,6 +153,15 @@ using it — the cards were written before the taxonomy was finalised.
 
 Providers wrap dependencies: `app/providers/tavily.py` and `app/providers/llm.py`. Both differ from `discovery-agent-svc`'s Tavily code on purpose — they use the async client (the fleet's blocks the event loop, which would stall a live meeting) and they **do not swallow failures into an empty result**, because "we could not look" and "there is nothing to find" need different operator responses.
 
+### STT stream recovery (#734)
+
+`GoogleSTTAdapter._stream_with_rollover` replaces a dead WebM/OGG worker on the next chunk with a clean join point. That's right for a stream Google ended at its limit, and wrong for one Google refuses: before #734 it reopened ~17 streams a second for the rest of the meeting, and the breaker never saw a failure because the branch `continue`d.
+
+- `_RecoveryBudget` gates it. A worker that died within `RECOVERY_MIN_LIFE_S` (10 s) having yielded nothing is a failed restart. Restarts after one wait `RECOVERY_BACKOFF_S` (0.5/1/2 s), and chunks arriving meanwhile are dropped, not queued. A long-lived or productive worker resets the count.
+- After `MAX_FAILED_RECOVERIES` it raises a **non-resync** `STTUnavailable`, so `stream()` records a breaker failure and `ws.py` goes RECORD_ONLY + ERR-07. Never give up with `resync=True`: the browser restarts its recorder and the loop moves up a level.
+- **A worker's error can reach `result_q` before its task is `done()`.** For containers the drain holds it in `deferred_exc` for the dead-worker branch rather than raising; raising there ended the session on whichever side of that race a chunk landed. It is re-raised if the audio ends first.
+- `ws.py` still treats an auth cause (`Reauthentication`, `credentials`) as log-and-stop with **no** ERR-07 banner. The adapter no longer hammers, but expired ADC is still silent to the operator.
+
 ## PREP: how a turn becomes research (C-02)
 
 `POST /v1/execute` → `PrepExecutor` (`app/logic/prep_executor.py`, on `app.state.prep`) → `SkillRegistry.execute("SKL-OIA-01")` → `ResearchBusiness`. The executor owns the registry and the brief cache because both are decisions that move as C-03 and C-04 land, and neither belongs in an HTTP handler.
@@ -294,6 +303,14 @@ black app/ tests/ && flake8 app/ tests/ && mypy app/
   values.
 - Tests: no mocks. Integration tests run against real Redis; the health-down
   case points at a genuinely closed port rather than a patched client.
+- A genuine Google failure needs no mock and no real credentials: write a
+  freshly generated RSA key into a service-account JSON and pass it as
+  `credentials_path`. Building the client needs no network; every stream then
+  fails inside its worker with `Unauthenticated: 401`, the same path as expired
+  ADC (`tests/integration/test_stt_recovery_live.py`).
+- `tests/fixtures/mediarecorder_20s.webm` is real MediaRecorder output, ~104
+  bytes per 20 ms timeslice. Pace it at that rate to reproduce browser timing;
+  large chunks hide per-chunk loops.
 
 
 ## Local environment traps
