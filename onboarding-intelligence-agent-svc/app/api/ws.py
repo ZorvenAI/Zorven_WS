@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+import weakref
 from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, WebSocket
@@ -389,6 +390,13 @@ async def _stt_loop(
 
                 record_stt_partial_latency((_time.perf_counter() - _partial_t0) * 1000)
     except STTUnavailable as exc:
+        if _superseded(stt_state):
+            # Ended by a newer `start` (#748): its error or resync belongs to
+            # audio nobody is waiting for. Reporting it would put a
+            # transcribing session into RECORD_ONLY, or restart the recorders
+            # yet again.
+            logger.info("stt_superseded_stream_ended", reason=exc.reason)
+            return
         if getattr(exc, "resync", False):
             # The adapter can't go on with this recorder's audio: a WebM stream
             # with no init segment (a reconnected socket) or a LINEAR16 stream
@@ -396,6 +404,13 @@ async def _stt_loop(
             # next `start` carries the new recorder's origin (#738). #697
             # dropped this send, and live transcription then stopped silently
             # for the rest of the meeting after any reconnect.
+            if stt_state.get("resync_sent"):
+                # Multi-mic: every stream of one recorder generation hits the
+                # same cause, but restartAudio() already restarts every
+                # recorder. One resync per `start`, not one per mic.
+                logger.info("stt_resync_already_requested", reason=exc.reason)
+                return
+            stt_state["resync_sent"] = True
             logger.info("stt_resync_requested", reason=exc.reason)
             try:
                 frame = Resync(from_seq=0, reason="restart recorder")
@@ -434,6 +449,9 @@ async def _stt_loop(
     except WebSocketDisconnect:
         pass
     except Exception as exc:  # noqa: BLE001
+        if _superseded(stt_state):
+            logger.info("stt_superseded_stream_ended", reason=type(exc).__name__)
+            return
         logger.error("stt_loop_failed", error=f"{type(exc).__name__}: {exc}")
         await session.set_mode(LiveSessionManager.MODE_RECORD_ONLY)
         await _send_error_frame(
@@ -1515,32 +1533,40 @@ async def _send_degraded_frame(
         pass
 
 
+def _superseded(stt_state: dict[str, Any]) -> bool:
+    """Whether the current STT stream task was ended by a newer `start`."""
+    ended = stt_state.get("superseded")
+    return ended is not None and asyncio.current_task() in ended
+
+
 async def _end_running_streams(
     queues: dict[int, asyncio.Queue[bytes | None]],
     tasks: dict[int, asyncio.Task[None]],
+    stt_state: dict[str, Any],
     *,
     timeout_s: float = 5.0,
 ) -> None:
     """End every still-running multi-mic STT stream (#748).
 
     End of audio first, so each stream flushes the finals for audio it was
-    already fed; cancel one that hasn't finished within ``timeout_s``.
+    already fed; cancel whatever hasn't finished within ``timeout_s``, one
+    limit for all of them (this runs on the socket's receive loop). Each is
+    marked superseded first, so its ending reports nothing to the browser.
     """
+    running = [t for t in tasks.values() if not t.done()]
+    ended: weakref.WeakSet[asyncio.Task[Any]] = stt_state.setdefault(
+        "superseded", weakref.WeakSet()
+    )
+    ended.update(running)
     for q in list(queues.values()):
         q.put_nowait(None)
-    for t in tasks.values():
-        if t.done():
-            continue
-        try:
-            await asyncio.wait_for(asyncio.shield(t), timeout=timeout_s)
-        except asyncio.TimeoutError:
-            t.cancel()
-            try:
-                await t
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
-        except Exception:  # noqa: BLE001 - the stream logs its own failure
-            pass
+    if not running:
+        return
+    _, pending = await asyncio.wait(running, timeout=timeout_s)
+    for t in pending:
+        t.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def _cancel_recovery(stt_state: dict[str, Any]) -> None:
@@ -1690,7 +1716,7 @@ async def _handle_control(
                     ended=len(ended),
                     running=len(existing_tasks) - len(ended),
                 )
-                await _end_running_streams(existing_sq or {}, existing_tasks)
+                await _end_running_streams(existing_sq or {}, existing_tasks, stt_state)
 
             # Stale streams — clean up so the new start can proceed.
             # Preserve the elapsed time so post-resync timestamps stay
@@ -1708,6 +1734,8 @@ async def _handle_control(
             stt_state["stt_task"] = None
 
         await _cancel_recovery(stt_state)
+        # A new recorder generation: its streams may ask for a resync again.
+        stt_state["resync_sent"] = False
 
         stt: STTAdapter | None = getattr(websocket.app.state, "stt", None)
         stt_configured = stt is not None and getattr(stt, "configured", True)

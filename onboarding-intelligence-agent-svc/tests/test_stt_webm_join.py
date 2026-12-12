@@ -33,6 +33,7 @@ from app.cache.redis_manager import TenantKeys
 from app.circuit_breaker.breaker import BreakerRegistry, CircuitBreaker, State
 from app.providers.stt import (
     DEPENDENCY,
+    WEBM_LEAD_IN_CHUNKS,
     FakeSTTAdapter,
     GoogleSTTAdapter,
     STTUnavailable,
@@ -67,7 +68,7 @@ def _adapter(breaker: CircuitBreaker) -> GoogleSTTAdapter:
     )
 
 
-def _mid_recorder(n: int = 5, size: int = 104) -> list[bytes]:
+def _mid_recorder(n: int = WEBM_LEAD_IN_CHUNKS + 2, size: int = 104) -> list[bytes]:
     """Real recorder audio from well past its init segment."""
     data = FIXTURE.read_bytes()
     start = len(data) // 2
@@ -112,6 +113,25 @@ async def test_a_header_split_across_chunks_is_still_recognised():
         async for _ in adapter.stream(
             _paced([data[:2], data[2:3], data[3:200]]), codec=WEBM
         ):
+            pass
+
+    assert raised.value.resync is False
+    assert isinstance(raised.value.__cause__, FileNotFoundError)
+
+
+@pytest.mark.unit
+async def test_a_stale_chunk_ahead_of_the_header_is_skipped_not_resynced():
+    """#746 review: a pre-#751 browser can deliver the old recorder's last
+    chunk after the new `start`. Answering that with a resync restarts the
+    recorder into the same race, in a loop; the chunk is dropped instead and
+    the stream opens on the header (here, failing on the missing
+    credentials)."""
+    data = FIXTURE.read_bytes()
+    stale = _mid_recorder(2)
+    adapter = _adapter(_breaker())
+
+    with pytest.raises(STTUnavailable) as raised:
+        async for _ in adapter.stream(_paced([*stale, data[:200]]), codec=WEBM):
             pass
 
     assert raised.value.resync is False
@@ -232,6 +252,25 @@ def test_a_socket_joining_mid_recorder_gets_a_resync(live):
 
     assert frame["reason"] == "restart recorder"
     assert sock_client.app.state.stt._client is None
+
+
+@pytest.mark.integration
+def test_two_headerless_mics_get_one_resync_not_two(live):
+    """#748 review: each mic's stream joins mid-recorder after a reconnect,
+    but restartAudio() restarts every recorder, so one resync is enough. Two
+    restarted the recorders twice, and the second `start` was ignored."""
+    sock_client, session_id = live
+    sock_client.app.state.stt = _adapter(_breaker())
+    with open_socket(sock_client, session_id=session_id("two-mics")) as socket:
+        socket.send_text(_start(streams=TWO_MICS, recorder_origin_s=10.0))
+        for chunk in _mid_recorder():
+            socket.send_bytes(b"\x00" + chunk)
+            socket.send_bytes(b"\x01" + chunk)
+        _next_frame_of(socket, "resync")
+        # Both mics' audio arrived together, so a second resync would follow
+        # within milliseconds.
+        with pytest.raises(AssertionError, match="no 'resync' frame"):
+            _next_frame_of(socket, "resync", timeout=1.5)
 
 
 @pytest.mark.integration

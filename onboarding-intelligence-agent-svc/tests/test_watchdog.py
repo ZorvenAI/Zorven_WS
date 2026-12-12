@@ -108,7 +108,8 @@ def _finalised(stub) -> list[tuple[str, str]]:
 
 
 def _own(tenant_id: str) -> str:
-    return f"{KEY_PREFIX}{tenant_id}:session:*"
+    """This tenant's session keys, built the way the code writes them."""
+    return TenantKeys(tenant_id).session("*")
 
 
 async def _write_session_with_heartbeat(
