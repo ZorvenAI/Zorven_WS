@@ -1642,7 +1642,15 @@ async def _handle_control(
 
         stt_state["recording_id"] = start.recording_id
         stt_state["stt_started_at"] = _time.monotonic()
-        resync_offset = stt_state.get("stt_offset_s", 0.0)
+        if start.recorder_origin_s is not None:
+            # The browser's audio clock (#738). Unlike the wall-clock sum
+            # below it ignores start-up, round trips and stalled tabs, and it
+            # survives a reconnect: stt_state is per socket, so the sum
+            # restarts at 0 on a new socket while the recorder does not.
+            resync_offset = start.recorder_origin_s
+            stt_state["stt_offset_s"] = resync_offset
+        else:
+            resync_offset = stt_state.get("stt_offset_s", 0.0)
 
         if start.operator_speaker is not None:
             await session.set_operator_speaker(start.operator_speaker)

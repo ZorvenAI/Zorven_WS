@@ -289,6 +289,14 @@ class StartFrame(BaseModel):
     sample_rate: int
     operator_speaker: int | None = None
     streams: list[StreamDescriptor] | None = None
+    #: Recording time, by the browser's audio clock, at which the MediaRecorder
+    #: now sending audio started (its Timecode 0). STT times are relative to
+    #: that recorder, so this places them on the recording's timeline across a
+    #: resync and a reconnect (#738). Absent from older clients: the server
+    #: then falls back to wall-clock elapsed time.
+    recorder_origin_s: float | None = Field(
+        default=None, ge=0.0, le=86_400.0, allow_inf_nan=False
+    )
 
 
 class ResumeFrame(BaseModel):
