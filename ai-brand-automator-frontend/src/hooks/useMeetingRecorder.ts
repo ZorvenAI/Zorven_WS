@@ -83,6 +83,15 @@ export interface UseMeetingRecorder {
   stop: () => Promise<void>;
   /** Restart the MediaRecorder on the same stream (fresh container header). */
   restartAudio: () => void;
+  /**
+   * Recording time, by the audio clock, at which the MediaRecorder now
+   * producing chunks started: its WebM Timecode 0. Sent in `start` as
+   * `recorder_origin_s` so the server places STT times on the recording's
+   * timeline across a resync or a reconnect (#738). A function, not state:
+   * the resync handler calls it right after `restartAudio()`, before React
+   * would re-render.
+   */
+  recorderOrigin: () => number;
 }
 
 /** The first opus type this browser will actually produce, or null. */
@@ -104,6 +113,7 @@ export function useMeetingRecorder(): UseMeetingRecorder {
   const stream = useRef<MediaStream | null>(null);
   const audioContext = useRef<AudioContext | null>(null);
   const startedAt = useRef(0);
+  const originRef = useRef(0);
   const ticker = useRef<ReturnType<typeof setInterval> | null>(null);
   const nextIndex = useRef(0);
   const generationRef = useRef(0);
@@ -225,6 +235,7 @@ export function useMeetingRecorder(): UseMeetingRecorder {
       };
     }
 
+    originRef.current = readElapsed();
     media.start(TIMESLICE_MS);
     setState('recording');
     setElapsed(0);
@@ -333,12 +344,26 @@ export function useMeetingRecorder(): UseMeetingRecorder {
       }
     };
 
+    originRef.current = readElapsed();
     newMedia.start(TIMESLICE_MS);
-  }, [state, mimeType, teardown]);
+  }, [state, mimeType, teardown, readElapsed]);
 
   useEffect(() => {
     restartRef.current = restartAudio;
   }, [restartAudio]);
 
-  return { state, error, elapsedSeconds, chunksRef, chunkCount, mimeType, start, stop, restartAudio };
+  const recorderOrigin = useCallback(() => originRef.current, []);
+
+  return {
+    state,
+    error,
+    elapsedSeconds,
+    chunksRef,
+    chunkCount,
+    mimeType,
+    start,
+    stop,
+    restartAudio,
+    recorderOrigin,
+  };
 }

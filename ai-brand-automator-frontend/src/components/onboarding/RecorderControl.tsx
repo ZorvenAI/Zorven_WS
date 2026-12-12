@@ -88,7 +88,17 @@ export default function RecorderControl({
   const multiMic = useMultiMicRecorder(multiDevices);
   const live: UseMeetingRecorder | UseMultiMicRecorder = recorder ?? (useMulti ? multiMic : singleMic);
 
-  const { state, error, elapsedSeconds, chunksRef, chunkCount, start, stop, restartAudio } = live;
+  const {
+    state,
+    error,
+    elapsedSeconds,
+    chunksRef,
+    chunkCount,
+    start,
+    stop,
+    restartAudio,
+    recorderOrigin,
+  } = live;
   const recording = state === 'recording';
   const busy = state === 'requesting' || state === 'stopping';
 
@@ -168,6 +178,8 @@ export default function RecorderControl({
         recording_id: rid,
         codec: 'audio/webm;codecs=opus',
         sample_rate: SAMPLE_RATE,
+        // Where this recorder sits on the recording's timeline (#738).
+        recorder_origin_s: recorderOrigin(),
       };
       if (micAssignments.length > 0) {
         frame.streams = micAssignments.map((a) => ({
@@ -178,7 +190,7 @@ export default function RecorderControl({
       }
       sendControl(frame);
     }
-  }, [sessionId, start, sendControl, micAssignments]);
+  }, [sessionId, start, sendControl, micAssignments, recorderOrigin]);
 
   const end = useCallback(async () => {
     elapsedAtStop.current = elapsedSeconds;
@@ -214,6 +226,9 @@ export default function RecorderControl({
           recording_id: recordingId,
           codec: 'audio/webm;codecs=opus',
           sample_rate: SAMPLE_RATE,
+          // The recorder restartAudio() just started, by the audio clock:
+          // the server places its STT times from here, not wall-clock (#738).
+          recorder_origin_s: recorderOrigin(),
         };
         if (micAssignments.length > 0) {
           frame.streams = micAssignments.map((a) => ({
@@ -226,7 +241,15 @@ export default function RecorderControl({
       }
     };
     return () => { onResyncRef.current = null; };
-  }, [onResyncRef, recording, restartAudio, sendControl, recordingId, micAssignments]);
+  }, [
+    onResyncRef,
+    recording,
+    restartAudio,
+    recorderOrigin,
+    sendControl,
+    recordingId,
+    micAssignments,
+  ]);
 
   if (!consentGranted) {
     return (

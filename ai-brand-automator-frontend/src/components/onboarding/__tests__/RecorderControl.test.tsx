@@ -25,12 +25,20 @@ import {
   type UseChunkUploader,
 } from '@/hooks/useChunkUploader';
 import type { UseMeetingRecorder } from '@/hooks/useMeetingRecorder';
+import { useMultiMicRecorder } from '@/hooks/useMultiMicRecorder';
 import {
   BLOCKED_MESSAGE,
   TIMESLICE_MS,
   UNSUPPORTED_MESSAGE,
   useMeetingRecorder,
 } from '@/hooks/useMeetingRecorder';
+
+// Only the recording row the start frame names: there is no backend under
+// Jest. The same module is mocked this way in five other onboarding suites.
+jest.mock('@/lib/onboarding-sessions', () => ({
+  ...jest.requireActual('@/lib/onboarding-sessions'),
+  openRecording: async () => ({ recording_id: 'rec-738' }),
+}));
 
 /** A MediaRecorder that behaves like one, so the hook's logic runs unchanged. */
 class FakeMediaRecorder {
@@ -124,6 +132,7 @@ const recorderStub = (over: Partial<UseMeetingRecorder> = {}): UseMeetingRecorde
   start: async () => {},
   stop: async () => {},
   restartAudio: () => {},
+  recorderOrigin: () => 0,
   ...over,
 });
 
@@ -486,5 +495,95 @@ describe('F-03 · the operator can see whether audio is safe', () => {
     );
 
     expect(screen.getByRole('alert')).toHaveTextContent(/could not be saved/i);
+  });
+});
+
+// ── #738 · where each recorder sits on the recording's timeline ──────
+
+describe('#738 · start frames carry the recorder origin by the audio clock', () => {
+  it('the first recorder starts at origin 0, whatever the audio clock read', async () => {
+    FakeAudioContext.now = 5; // a context that has been running a while
+    const { result } = renderHook(() => useMeetingRecorder());
+    await act(() => result.current.start());
+
+    expect(result.current.recorderOrigin()).toBe(0);
+  });
+
+  it('a restarted recorder starts where the audio got to, not the wall clock', async () => {
+    /**
+     * The server adds this to every STT time from the new recorder. Wall-clock
+     * would also count the reconnect, the browser's start-up and a stalled
+     * tab, none of which is audio (#738). Both clocks move here, and only the
+     * audio clock may show up in the origin.
+     */
+    jest.useFakeTimers();
+    try {
+      FakeAudioContext.now = 5;
+      const { result } = renderHook(() => useMeetingRecorder());
+      await act(() => result.current.start());
+
+      jest.setSystemTime(Date.now() + 600_000); // ten minutes of wall clock
+      FakeAudioContext.now = 5 + 42.5; // 42.5 s of audio
+      await act(async () => {
+        result.current.restartAudio();
+      });
+
+      expect(FakeMediaRecorder.instances).toHaveLength(2);
+      expect(result.current.recorderOrigin()).toBeCloseTo(42.5, 6);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('the multi-mic recorder reports the same origin for its restart', async () => {
+    const devices = [
+      { deviceId: 'a', streamIndex: 0, label: 'Host' },
+      { deviceId: 'b', streamIndex: 1, label: 'Guest' },
+    ];
+    const { result } = renderHook(() => useMultiMicRecorder(devices));
+    await act(() => result.current.start());
+    expect(result.current.recorderOrigin()).toBe(0);
+
+    FakeAudioContext.now = 17.25;
+    await act(async () => {
+      result.current.restartAudio();
+    });
+
+    expect(result.current.recorderOrigin()).toBeCloseTo(17.25, 6);
+  });
+
+  it('sends recorder_origin_s in the first start and in the start after a resync', async () => {
+    const sent: Record<string, unknown>[] = [];
+    const resync: { current: (() => void) | null } = { current: null };
+    const user = userEvent.setup();
+    render(
+      <RecorderControl
+        consentGranted
+        sessionId="738"
+        sendControl={(frame) => sent.push(frame)}
+        onResyncRef={resync}
+        uploader={{
+          status: 'uploading',
+          uploadedBytes: 0,
+          pendingBytes: 0,
+          message: null,
+          streams: [],
+          finalise: async () => {},
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /start recording/i }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+
+    FakeAudioContext.now = 61.5;
+    await act(async () => {
+      resync.current?.();
+    });
+
+    expect(sent.map((f) => [f.type, f.recorder_origin_s])).toEqual([
+      ['start', 0],
+      ['start', 61.5],
+    ]);
   });
 });

@@ -48,6 +48,15 @@ export interface UseMultiMicRecorder {
   start: () => Promise<void>;
   stop: () => Promise<void>;
   restartAudio: () => void;
+  /**
+   * Recording time, by the audio clock, at which the MediaRecorder now
+   * producing chunks started: its WebM Timecode 0. Sent in `start` as
+   * `recorder_origin_s` so the server places STT times on the recording's
+   * timeline across a resync or a reconnect (#738). A function, not state:
+   * the resync handler calls it right after `restartAudio()`, before React
+   * would re-render.
+   */
+  recorderOrigin: () => number;
 }
 
 interface StreamHandle {
@@ -69,6 +78,7 @@ export function useMultiMicRecorder(
   const handles = useRef<StreamHandle[]>([]);
   const audioContext = useRef<AudioContext | null>(null);
   const startedAt = useRef(0);
+  const originRef = useRef(0);
   const ticker = useRef<ReturnType<typeof setInterval> | null>(null);
   const nextIndex = useRef(0);
   const restartRef = useRef<(() => void) | null>(null);
@@ -175,6 +185,7 @@ export function useMultiMicRecorder(
     handles.current = opened;
     setMimeType(type);
 
+    originRef.current = readElapsed();
     for (const h of opened) {
       h.recorder.start(TIMESLICE_MS);
     }
@@ -238,6 +249,7 @@ export function useMultiMicRecorder(
     const type = mimeType ?? supportedOpusMimeType();
     if (!type) return;
 
+    originRef.current = readElapsed();
     const replaced: StreamHandle[] = [];
     for (const h of handles.current) {
       if (h.recorder.state !== 'inactive') {
@@ -266,11 +278,24 @@ export function useMultiMicRecorder(
       replaced.push({ streamIndex, mediaStream: h.mediaStream, recorder: newRec });
     }
     handles.current = replaced;
-  }, [state, mimeType, teardown]);
+  }, [state, mimeType, teardown, readElapsed]);
 
   useEffect(() => {
     restartRef.current = restartAudio;
   }, [restartAudio]);
 
-  return { state, error, elapsedSeconds, chunksRef, chunkCount, mimeType, start, stop, restartAudio };
+  const recorderOrigin = useCallback(() => originRef.current, []);
+
+  return {
+    state,
+    error,
+    elapsedSeconds,
+    chunksRef,
+    chunkCount,
+    mimeType,
+    start,
+    stop,
+    restartAudio,
+    recorderOrigin,
+  };
 }
