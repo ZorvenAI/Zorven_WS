@@ -396,7 +396,11 @@ async def _stt_loop(
         is_auth_error = (
             "Reauthentication" in cause_str or "credentials" in cause_str.lower()
         )
-        if is_auth_error:
+        # Once the adapter has stopped replacing failing streams nothing else
+        # retries, so even an auth failure must degrade visibly and start the
+        # recovery probe; otherwise renewed credentials never bring live
+        # transcription back (#734).
+        if is_auth_error and not exc.retries_exhausted:
             logger.info("stt_auth_unavailable", reason=cause_str)
         else:
             logger.warning("stt_unavailable", reason=exc.reason, mode=exc.degraded_mode)

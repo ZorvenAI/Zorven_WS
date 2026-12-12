@@ -157,10 +157,13 @@ Providers wrap dependencies: `app/providers/tavily.py` and `app/providers/llm.py
 
 `GoogleSTTAdapter._stream_with_rollover` replaces a dead WebM/OGG worker on the next chunk with a clean join point. That's right for a stream Google ended at its limit, and wrong for one Google refuses: before #734 it reopened ~17 streams a second for the rest of the meeting, and the breaker never saw a failure because the branch `continue`d.
 
-- `_RecoveryBudget` gates it. A worker that died within `RECOVERY_MIN_LIFE_S` (10 s) having yielded nothing is a failed restart. Restarts after one wait `RECOVERY_BACKOFF_S` (0.5/1/2 s), and chunks arriving meanwhile are dropped, not queued. A long-lived or productive worker resets the count.
-- After `MAX_FAILED_RECOVERIES` it raises a **non-resync** `STTUnavailable`, so `stream()` records a breaker failure and `ws.py` goes RECORD_ONLY + ERR-07. Never give up with `resync=True`: the browser restarts its recorder and the loop moves up a level.
-- **A worker's error can reach `result_q` before its task is `done()`.** For containers the drain holds it in `deferred_exc` for the dead-worker branch rather than raising; raising there ended the session on whichever side of that race a chunk landed. It is re-raised if the audio ends first.
-- `ws.py` still treats an auth cause (`Reauthentication`, `credentials`) as log-and-stop with **no** ERR-07 banner. The adapter no longer hammers, but expired ADC is still silent to the operator.
+- **Workers return how they ended; they never post errors to `result_q`.** `_stream_worker` returns `_WorkerEnd(error, produced)`. The shared queue made a dying stream's error unattributable during a rollover overlap, and readable before its task was `done()`, a race that ended sessions at random. Read a finished worker with `_ended(task)`.
+- `_RecoveryBudget` gates restarts. A worker that died having transcribed nothing is a failure **however long it lived**: in a network outage each attempt hangs for a connect timeout first, and an age rule let that retry for ever. Restarts after a failure wait `RECOVERY_BACKOFF_S` (0.5/1/2 s), with chunks dropped meanwhile; a productive worker resets the count.
+- After `MAX_FAILED_RECOVERIES` it raises `STTUnavailable(retries_exhausted=True)`, non-resync, so the breaker counts it. Never give up with `resync=True`: the browser restarts its recorder and the loop moves up a level.
+- `ws.py` normally treats an auth cause (`Reauthentication`, `credentials`) as log-and-stop, with no banner. **Not when `retries_exhausted`**: nothing else would retry, so it goes RECORD_ONLY + ERR-07 and starts the recovery probe, which brings transcription back once credentials are renewed.
+- A rollover whose **incoming** stream dies during the overlap is aborted: the outgoing stream keeps serving, the death is charged to the budget, and the next rollover waits out its backoff.
+- Audio ending while a failed stream is unreplaced (mid-backoff) raises the stream's error, so the breaker records a failure rather than a success.
+- LINEAR16 has no in-adapter recovery: a stream that ends cleanly raises `resync`, one that fails raises its error (a breaker failure, RECORD_ONLY).
 
 ## PREP: how a turn becomes research (C-02)
 
