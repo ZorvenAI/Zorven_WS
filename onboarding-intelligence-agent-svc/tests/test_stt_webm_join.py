@@ -54,6 +54,17 @@ TENANT = "t-1"  # the tenant the handshake stub authorises
 EVENT = {"text": "hello there", "is_final": True, "t_start": 0.25, "t_end": 0.5}
 
 
+CREDENTIALS = "/nonexistent/oia-test-credentials.json"
+#: How the stream fails once it opens: proof it got past the header check.
+MISSING_CREDENTIALS = (
+    f"FileNotFoundError: [Errno 2] No such file or directory: '{CREDENTIALS}'"
+)
+
+
+def _described(error: BaseException | None) -> str:
+    return f"{type(error).__name__}: {error}"
+
+
 def _breaker() -> CircuitBreaker:
     """The real STT breaker, opening on its first failure, so a counted
     failure is visible through its state."""
@@ -64,7 +75,7 @@ def _breaker() -> CircuitBreaker:
 def _adapter(breaker: CircuitBreaker) -> GoogleSTTAdapter:
     return GoogleSTTAdapter(
         project="oia-test-no-such-project",
-        credentials_path="/nonexistent/oia-test-credentials.json",
+        credentials_path=CREDENTIALS,
         breaker=breaker,
     )
 
@@ -117,7 +128,7 @@ async def test_a_header_split_across_chunks_is_still_recognised():
             pass
 
     assert raised.value.resync is False
-    assert isinstance(raised.value.__cause__, FileNotFoundError)
+    assert _described(raised.value.__cause__) == MISSING_CREDENTIALS
 
 
 @pytest.mark.unit
@@ -136,7 +147,7 @@ async def test_a_stale_chunk_ahead_of_the_header_is_skipped_not_resynced():
             pass
 
     assert raised.value.resync is False
-    assert isinstance(raised.value.__cause__, FileNotFoundError)
+    assert _described(raised.value.__cause__) == MISSING_CREDENTIALS
 
 
 @pytest.mark.unit
