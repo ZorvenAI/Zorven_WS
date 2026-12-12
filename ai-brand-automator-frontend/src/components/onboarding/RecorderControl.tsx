@@ -98,6 +98,7 @@ export default function RecorderControl({
     stop,
     restartAudio,
     recorderOrigin,
+    onRestarted,
   } = live;
   const recording = state === 'recording';
   const busy = state === 'requesting' || state === 'stopping';
@@ -215,41 +216,42 @@ export default function RecorderControl({
     endRef.current = end;
   }, [end]);
 
+  // Tell the server about every new recorder, however it came about: a resync
+  // the server asked for, or a MediaRecorder error the hook recovered from.
+  // Each starts a new container at Timecode 0, so the server needs its origin
+  // (#738); an error restart used to send nothing, leaving the server, and the
+  // start frame useLiveSocket replays, on the previous recorder's origin.
+  useEffect(() => {
+    onRestarted(() => {
+      if (!sendControl || !recordingId) return;
+      const frame: Record<string, unknown> = {
+        type: 'start',
+        recording_id: recordingId,
+        codec: 'audio/webm;codecs=opus',
+        sample_rate: SAMPLE_RATE,
+        recorder_origin_s: recorderOrigin(),
+      };
+      if (micAssignments.length > 0) {
+        frame.streams = micAssignments.map((a) => ({
+          stream_index: a.streamIndex,
+          speaker_name: a.label,
+          speaker_role: a.role,
+        }));
+      }
+      sendControl(frame);
+    });
+    return () => onRestarted(null);
+  }, [onRestarted, recorderOrigin, sendControl, recordingId, micAssignments]);
+
+  // A resync only restarts the recorder; the restart listener above sends start.
   useEffect(() => {
     if (!onResyncRef) return;
     onResyncRef.current = () => {
       if (!recording || !restartAudio) return;
       restartAudio();
-      if (sendControl && recordingId) {
-        const frame: Record<string, unknown> = {
-          type: 'start',
-          recording_id: recordingId,
-          codec: 'audio/webm;codecs=opus',
-          sample_rate: SAMPLE_RATE,
-          // The recorder restartAudio() just started, by the audio clock:
-          // the server places its STT times from here, not wall-clock (#738).
-          recorder_origin_s: recorderOrigin(),
-        };
-        if (micAssignments.length > 0) {
-          frame.streams = micAssignments.map((a) => ({
-            stream_index: a.streamIndex,
-            speaker_name: a.label,
-            speaker_role: a.role,
-          }));
-        }
-        sendControl(frame);
-      }
     };
     return () => { onResyncRef.current = null; };
-  }, [
-    onResyncRef,
-    recording,
-    restartAudio,
-    recorderOrigin,
-    sendControl,
-    recordingId,
-    micAssignments,
-  ]);
+  }, [onResyncRef, recording, restartAudio]);
 
   if (!consentGranted) {
     return (

@@ -52,6 +52,7 @@ class FakeMediaRecorder {
   state: 'inactive' | 'recording' = 'inactive';
   ondataavailable: ((event: { data: Blob }) => void) | null = null;
   onstop: (() => void) | null = null;
+  onerror: (() => void) | null = null;
   timeslice: number | null = null;
 
   constructor(
@@ -133,6 +134,7 @@ const recorderStub = (over: Partial<UseMeetingRecorder> = {}): UseMeetingRecorde
   stop: async () => {},
   restartAudio: () => {},
   recorderOrigin: () => 0,
+  onRestarted: () => {},
   ...over,
 });
 
@@ -584,6 +586,51 @@ describe('#738 · start frames carry the recorder origin by the audio clock', ()
     expect(sent.map((f) => [f.type, f.recorder_origin_s])).toEqual([
       ['start', 0],
       ['start', 61.5],
+    ]);
+  });
+});
+
+
+describe('#738 review · a recorder that restarts itself still tells the server', () => {
+  it('sends a start with the new origin after a MediaRecorder error', async () => {
+    /**
+     * The hook recovers from a MediaRecorder error by starting a new recorder
+     * on the same stream: a new container at Timecode 0. That restart used to
+     * send nothing, so the server, and the start frame useLiveSocket replays
+     * on reconnect, kept the previous recorder's origin.
+     */
+    grant = async () => ({
+      getTracks: () => [{ stop: () => {}, readyState: 'live' }],
+    });
+    const sent: Record<string, unknown>[] = [];
+    const user = userEvent.setup();
+    render(
+      <RecorderControl
+        consentGranted
+        sessionId="738"
+        sendControl={(frame) => sent.push(frame)}
+        uploader={{
+          status: 'uploading',
+          uploadedBytes: 0,
+          pendingBytes: 0,
+          message: null,
+          streams: [],
+          finalise: async () => {},
+        }}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: /start recording/i }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+
+    FakeAudioContext.now = 1800; // thirty minutes in
+    await act(async () => {
+      latest().onerror?.();
+    });
+
+    expect(FakeMediaRecorder.instances).toHaveLength(2);
+    expect(sent.map((f) => [f.type, f.recorder_origin_s])).toEqual([
+      ['start', 0],
+      ['start', 1800],
     ]);
   });
 });

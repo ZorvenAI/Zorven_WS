@@ -57,6 +57,13 @@ export interface UseMultiMicRecorder {
    * would re-render.
    */
   recorderOrigin: () => number;
+  /**
+   * Register the one listener told after every recorder restart, whether a
+   * resync asked for it or a MediaRecorder error caused it. The new recorder
+   * starts a new container at Timecode 0, so the server must hear its origin
+   * every time; an error restart used to tell it nothing (#738).
+   */
+  onRestarted: (listener: (() => void) | null) => void;
 }
 
 interface StreamHandle {
@@ -79,6 +86,7 @@ export function useMultiMicRecorder(
   const audioContext = useRef<AudioContext | null>(null);
   const startedAt = useRef(0);
   const originRef = useRef(0);
+  const restartedRef = useRef<(() => void) | null>(null);
   const ticker = useRef<ReturnType<typeof setInterval> | null>(null);
   const nextIndex = useRef(0);
   const restartRef = useRef<(() => void) | null>(null);
@@ -278,6 +286,7 @@ export function useMultiMicRecorder(
       replaced.push({ streamIndex, mediaStream: h.mediaStream, recorder: newRec });
     }
     handles.current = replaced;
+    restartedRef.current?.();
   }, [state, mimeType, teardown, readElapsed]);
 
   useEffect(() => {
@@ -285,6 +294,9 @@ export function useMultiMicRecorder(
   }, [restartAudio]);
 
   const recorderOrigin = useCallback(() => originRef.current, []);
+  const onRestarted = useCallback((listener: (() => void) | null) => {
+    restartedRef.current = listener;
+  }, []);
 
   return {
     state,
@@ -297,5 +309,6 @@ export function useMultiMicRecorder(
     stop,
     restartAudio,
     recorderOrigin,
+    onRestarted,
   };
 }

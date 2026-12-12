@@ -92,6 +92,13 @@ export interface UseMeetingRecorder {
    * would re-render.
    */
   recorderOrigin: () => number;
+  /**
+   * Register the one listener told after every recorder restart, whether a
+   * resync asked for it or a MediaRecorder error caused it. The new recorder
+   * starts a new container at Timecode 0, so the server must hear its origin
+   * every time; an error restart used to tell it nothing (#738).
+   */
+  onRestarted: (listener: (() => void) | null) => void;
 }
 
 /** The first opus type this browser will actually produce, or null. */
@@ -114,6 +121,7 @@ export function useMeetingRecorder(): UseMeetingRecorder {
   const audioContext = useRef<AudioContext | null>(null);
   const startedAt = useRef(0);
   const originRef = useRef(0);
+  const restartedRef = useRef<(() => void) | null>(null);
   const ticker = useRef<ReturnType<typeof setInterval> | null>(null);
   const nextIndex = useRef(0);
   const generationRef = useRef(0);
@@ -346,6 +354,7 @@ export function useMeetingRecorder(): UseMeetingRecorder {
 
     originRef.current = readElapsed();
     newMedia.start(TIMESLICE_MS);
+    restartedRef.current?.();
   }, [state, mimeType, teardown, readElapsed]);
 
   useEffect(() => {
@@ -353,6 +362,9 @@ export function useMeetingRecorder(): UseMeetingRecorder {
   }, [restartAudio]);
 
   const recorderOrigin = useCallback(() => originRef.current, []);
+  const onRestarted = useCallback((listener: (() => void) | null) => {
+    restartedRef.current = listener;
+  }, []);
 
   return {
     state,
@@ -365,5 +377,6 @@ export function useMeetingRecorder(): UseMeetingRecorder {
     stop,
     restartAudio,
     recorderOrigin,
+    onRestarted,
   };
 }
