@@ -79,9 +79,18 @@ export interface UseMeetingRecorder {
   /** Increments when a new chunk arrives — use as a dependency trigger. */
   chunkCount: number;
   mimeType: string | null;
-  start: () => Promise<void>;
+  /**
+   * The mime type now recording, or null if recording didn't start (refused
+   * codec, denied microphone). A caller must not announce a recording to
+   * the server on null (#751); the type is what it sends as the codec (#750).
+   */
+  start: () => Promise<string | null>;
   stop: () => Promise<void>;
-  /** Restart the MediaRecorder on the same stream (fresh container header). */
+  /**
+   * Restart the MediaRecorder on the same stream (fresh container header).
+   * The old recorder flushes its last chunk first; the new one starts, and
+   * the `onRestarted` listener runs, only after that (#751).
+   */
   restartAudio: () => void;
   /**
    * Recording time, by the audio clock, at which the MediaRecorder now
@@ -99,6 +108,50 @@ export interface UseMeetingRecorder {
    * every time; an error restart used to tell it nothing (#738).
    */
   onRestarted: (listener: (() => void) | null) => void;
+}
+
+/** How long a restart waits for a stop event before going ahead anyway. */
+export const RESTART_FLUSH_TIMEOUT_MS = 2000;
+
+export interface PendingRestart {
+  flushed: Promise<void>;
+  cancelled: boolean;
+}
+
+/**
+ * Run `next` once the old recorder(s) have stopped: when `whenStopped` is
+ * called, or after RESTART_FLUSH_TIMEOUT_MS if a stop event never comes, so
+ * one lost event can't disable every later restart. Not if cancelled.
+ */
+export function beginRestart(
+  slot: { current: PendingRestart | null },
+  next: () => void,
+): () => void {
+  let resolveFlushed: () => void = () => {};
+  const pending: PendingRestart = {
+    flushed: new Promise<void>((resolve) => {
+      resolveFlushed = resolve;
+    }),
+    cancelled: false,
+  };
+  slot.current = pending;
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    clearTimeout(fallback);
+    if (slot.current === pending) slot.current = null;
+    resolveFlushed();
+    if (!pending.cancelled) next();
+  };
+  const fallback = setTimeout(finish, RESTART_FLUSH_TIMEOUT_MS);
+  return finish;
+}
+
+/** Cancel a pending restart, if any: its new recorder(s) never start. */
+export function cancelRestart(slot: { current: PendingRestart | null }): void {
+  if (slot.current) slot.current.cancelled = true;
+  slot.current = null;
 }
 
 /** The first opus type this browser will actually produce, or null. */
@@ -126,6 +179,12 @@ export function useMeetingRecorder(): UseMeetingRecorder {
   const nextIndex = useRef(0);
   const generationRef = useRef(0);
   const restartRef = useRef<(() => void) | null>(null);
+  /**
+   * A restart waiting for the old recorder(s) to flush their last chunk.
+   * `stop()` awaits `flushed` rather than tearing down under it, and sets
+   * `cancelled` so no new recorder starts after the stop (#751 review).
+   */
+  const pendingRestart = useRef<PendingRestart | null>(null);
 
   /**
    * Elapsed comes from the audio clock, never from Date.now().
@@ -143,6 +202,24 @@ export function useMeetingRecorder(): UseMeetingRecorder {
     return Math.max(0, context.currentTime - startedAt.current);
   }, []);
 
+  /**
+   * Resume the audio clock whenever the browser suspends it mid-recording
+   * (#751): a suspended context's currentTime stops, so elapsed time and the
+   * next `recorder_origin_s` would fall behind the audio. Safari also uses
+   * `interrupted`, for a call or another app taking the audio session.
+   */
+  const keepRunning = useCallback((context: AudioContext) => {
+    context.onstatechange = () => {
+      const now = context.state as string;
+      if (audioContext.current !== context) return;
+      if (now === 'suspended' || now === 'interrupted') {
+        context.resume().catch(() => {
+          // Not allowed without a user gesture: the ticker shows the stall.
+        });
+      }
+    };
+  }, []);
+
   const teardown = useCallback(() => {
     if (ticker.current) {
       clearInterval(ticker.current);
@@ -153,6 +230,7 @@ export function useMeetingRecorder(): UseMeetingRecorder {
     void audioContext.current?.close?.();
     audioContext.current = null;
     recorder.current = null;
+    cancelRestart(pendingRestart);
   }, []);
 
   const start = useCallback(async () => {
@@ -165,7 +243,7 @@ export function useMeetingRecorder(): UseMeetingRecorder {
       // hour after the operator could have done anything about it.
       setState('unsupported');
       setError(UNSUPPORTED_MESSAGE);
-      return;
+      return null;
     }
 
     setState('requesting');
@@ -180,7 +258,7 @@ export function useMeetingRecorder(): UseMeetingRecorder {
       // even retry from, and the prompt will not reappear on its own.
       setState('blocked');
       setError(BLOCKED_MESSAGE);
-      return;
+      return null;
     }
 
     stream.current = granted;
@@ -205,6 +283,7 @@ export function useMeetingRecorder(): UseMeetingRecorder {
       await context.resume();
     }
     startedAt.current = context.currentTime;
+    keepRunning(context);
 
     const media = new MediaRecorder(granted, { mimeType: type });
     recorder.current = media;
@@ -235,7 +314,8 @@ export function useMeetingRecorder(): UseMeetingRecorder {
 
     for (const track of granted.getTracks()) {
       track.onended = () => {
-        if (recorder.current?.state === 'recording') {
+        // Also mid-restart, when the old recorder is already inactive.
+        if (recorder.current?.state === 'recording' || pendingRestart.current) {
           setError('Microphone disconnected.');
           setState('idle');
           teardown();
@@ -248,9 +328,23 @@ export function useMeetingRecorder(): UseMeetingRecorder {
     setState('recording');
     setElapsed(0);
     ticker.current = setInterval(() => setElapsed(readElapsed()), 200);
-  }, [readElapsed, teardown]);
+    return type;
+  }, [readElapsed, teardown, keepRunning]);
 
   const stop = useCallback(async () => {
+    const pending = pendingRestart.current;
+    if (pending) {
+      // Mid-restart: the old recorder is stopping and its last chunk is on
+      // its way. Wait for it rather than tearing down under it, and start no
+      // new recorder.
+      pending.cancelled = true;
+      setState('stopping');
+      await pending.flushed;
+      setElapsed(readElapsed());
+      setState('idle');
+      teardown();
+      return;
+    }
     const media = recorder.current;
     if (!media || media.state === 'inactive') {
       setState('idle');
@@ -314,47 +408,82 @@ export function useMeetingRecorder(): UseMeetingRecorder {
 
   const restartAudio = useCallback(() => {
     const currentStream = stream.current;
-    if (!currentStream || state !== 'recording') return;
-
-    const media = recorder.current;
-    if (media && media.state !== 'inactive') {
-      media.onstop = null;
-      media.stop();
-    }
+    if (!currentStream || state !== 'recording' || pendingRestart.current) return;
 
     const type = mimeType ?? supportedOpusMimeType();
     if (!type) return;
 
-    generationRef.current += 1;
-    const gen = generationRef.current;
-
-    const newMedia = new MediaRecorder(currentStream, { mimeType: type });
-    recorder.current = newMedia;
-
-    newMedia.ondataavailable = (event: BlobEvent) => {
-      if (!event.data || event.data.size === 0) return;
-      if (generationRef.current !== gen) return;
-      const index = nextIndex.current;
-      nextIndex.current += 1;
-      chunksRef.current.push({ blob: event.data, index });
-      setChunkCount((n) => n + 1);
+    const fail = () => {
+      setError('Recording interrupted — microphone became unavailable.');
+      setState('idle');
+      teardown();
     };
 
-    newMedia.onerror = () => {
-      const tracks = currentStream.getTracks();
-      const hasLiveTrack = tracks.some((t) => t.readyState === 'live');
-      if (hasLiveTrack && restartRef.current) {
-        restartRef.current();
-      } else {
-        setError('Recording interrupted — microphone became unavailable.');
-        setState('idle');
-        teardown();
+    const next = () => {
+      // Stopped, or unmounted, while the old recorder flushed.
+      if (stream.current !== currentStream) return;
+      // Unplugged while the old recorder flushed: onended was ignored then.
+      if (!currentStream.getTracks().some((t) => t.readyState !== 'ended')) {
+        fail();
+        return;
       }
+
+      // Only now: the old recorder's last chunk is already in the queue.
+      generationRef.current += 1;
+      const gen = generationRef.current;
+
+      let newMedia: MediaRecorder;
+      try {
+        newMedia = new MediaRecorder(currentStream, { mimeType: type });
+        newMedia.ondataavailable = (event: BlobEvent) => {
+          if (!event.data || event.data.size === 0) return;
+          if (generationRef.current !== gen) return;
+          const index = nextIndex.current;
+          nextIndex.current += 1;
+          chunksRef.current.push({ blob: event.data, index });
+          setChunkCount((n) => n + 1);
+        };
+        newMedia.onerror = () => {
+          const tracks = currentStream.getTracks();
+          const hasLiveTrack = tracks.some((t) => t.readyState === 'live');
+          if (hasLiveTrack && restartRef.current) {
+            restartRef.current();
+          } else {
+            fail();
+          }
+        };
+        originRef.current = readElapsed();
+        newMedia.start(TIMESLICE_MS);
+      } catch {
+        fail();
+        return;
+      }
+      recorder.current = newMedia;
+      // In the same task as start(): no chunk of the new recorder can reach
+      // the queue before the listener has queued its `start` frame.
+      restartedRef.current?.();
     };
 
-    originRef.current = readElapsed();
-    newMedia.start(TIMESLICE_MS);
-    restartedRef.current?.();
+    const finish = beginRestart(pendingRestart, next);
+    const media = recorder.current;
+    if (media && media.state !== 'inactive') {
+      // A recorder's last chunk arrives just before its `stop` event. It used
+      // to be dropped, because the generation moved on before it arrived; and
+      // a chunk that did arrive late would reach the server after the new
+      // `start`, as the first bytes of a stream that must begin with a WebM
+      // header (#751). So the next recorder waits for the stop.
+      media.onstop = finish;
+      try {
+        media.stop();
+      } catch {
+        finish();
+      }
+    } else {
+      // Already stopped (a MediaRecorder error): its final chunk, if the
+      // browser sends one, is dropped by the generation guard rather than
+      // arriving after the new `start`.
+      finish();
+    }
   }, [state, mimeType, teardown, readElapsed]);
 
   useEffect(() => {

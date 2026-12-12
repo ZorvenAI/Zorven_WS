@@ -104,44 +104,60 @@ export default function RecorderControl({
   const busy = state === 'requesting' || state === 'stopping';
 
   const [recordingId, setRecordingId] = useState<string | null>(null);
+  /** The container actually recording: WebM in Chromium, Ogg in Firefox (#750). */
+  const codecRef = useRef<string | null>(null);
   const elapsedAtStop = useRef(0);
   const sentChunkIndex = useRef(0);
   /** Set below, so the bound handler can reach `end` without a cycle. */
   const endRef = useRef<(() => Promise<void>) | null>(null);
 
-  useEffect(() => {
-    if (!recording || !sendBinary) return;
+  /**
+   * Audio, and the `start` sent after a recorder restart, leave through one
+   * queue, in order (#751). Reading a blob is asynchronous, so sending each
+   * chunk as its read finished let a chunk from the old recorder reach the
+   * server after the new `start`. The server needs a new stream's first
+   * bytes to be a WebM header, and asks for a resync if they aren't (#746):
+   * an out-of-order chunk there would restart the recorder again, and again.
+   */
+  const sendQueue = useRef<Promise<void>>(Promise.resolve());
+  const enqueue = useCallback((send: () => void | Promise<void>) => {
+    sendQueue.current = sendQueue.current.then(send).catch((err: unknown) => {
+      // Blob backing store evicted by Chrome under memory pressure, or a
+      // socket gone away. The next send still goes; this one is logged, so a
+      // lost `start` behind a resync loop leaves a trace.
+      console.warn('recorder_send_failed', err instanceof Error ? err.name : 'unknown');
+    });
+  }, []);
+
+  /** Queue every chunk not yet queued. Reads the chunk array, not state. */
+  const forwardChunks = useCallback(() => {
+    if (!sendBinary) return;
     const chunks = chunksRef.current;
     while (sentChunkIndex.current < chunks.length) {
       const chunk = chunks[sentChunkIndex.current];
-      if (chunk.blob) {
+      const blob = chunk.blob;
+      if (blob) {
         const streamIdx = 'streamIndex' in chunk ? (chunk as { streamIndex: number }).streamIndex : -1;
-        chunk.blob.arrayBuffer().then((buf) => {
+        enqueue(async () => {
+          const audio = new Uint8Array(await blob.arrayBuffer());
           if (streamIdx >= 0) {
-            const audio = new Uint8Array(buf);
             const prefixed = new Uint8Array(1 + audio.length);
             prefixed[0] = streamIdx;
             prefixed.set(audio, 1);
             sendBinary(prefixed);
           } else {
-            sendBinary(new Uint8Array(buf));
+            sendBinary(audio);
           }
-        }).catch(() => {
-          // Blob backing store evicted by Chrome under memory pressure.
         });
       }
       sentChunkIndex.current += 1;
     }
-    // Release blob references already consumed by both the WS sender (above)
-    // and the uploader (which runs absorb() on the same chunkCount trigger
-    // and always keeps pace).  Nulling the blob — not splicing the array —
-    // keeps indices stable for the uploader's consumed cursor.
-    for (let i = 0; i < sentChunkIndex.current; i++) {
-      if (chunks[i] && chunks[i].blob) {
-        (chunks[i] as { blob: Blob | null }).blob = null!;
-      }
-    }
-  }, [recording, chunkCount, sendBinary, chunksRef]);
+  }, [sendBinary, chunksRef, enqueue]);
+
+  useEffect(() => {
+    if (!recording || !sendBinary) return;
+    forwardChunks();
+  }, [recording, chunkCount, sendBinary, chunksRef, forwardChunks]);
 
   const ownUploader = useChunkUploader({
     recordingId,
@@ -162,6 +178,23 @@ export default function RecorderControl({
   });
   const uploader = injectedUploader ?? ownUploader;
 
+  // Release blob references both consumers are done with. Declared after
+  // useChunkUploader on purpose: effects run in declaration order, and when
+  // this ran in the socket effect above it nulled every chunk before the
+  // uploader's absorb() saw it, so nothing reached GCS while the socket was
+  // connected. Nulling the blob, not splicing the array, keeps indices
+  // stable for the uploader's consumed cursor; the send queue holds its own
+  // reference until the chunk is sent.
+  useEffect(() => {
+    if (!sendBinary) return;
+    const chunks = chunksRef.current;
+    for (let i = 0; i < sentChunkIndex.current; i++) {
+      if (chunks[i] && chunks[i].blob) {
+        (chunks[i] as { blob: Blob | null }).blob = null!;
+      }
+    }
+  }, [chunkCount, sendBinary, chunksRef]);
+
   const begin = useCallback(async () => {
     sentChunkIndex.current = 0;
     let rid: string | null = null;
@@ -172,12 +205,19 @@ export default function RecorderControl({
     } catch {
       setRecordingId(null);
     }
-    await start();
+    const codec = await start();
+    // Refused codec or denied microphone: nothing is recording, so the server
+    // must not be told to expect audio (#751).
+    if (!codec) {
+      setRecordingId(null);
+      return;
+    }
+    codecRef.current = codec;
     if (sendControl && rid) {
       const frame: Record<string, unknown> = {
         type: 'start',
         recording_id: rid,
-        codec: 'audio/webm;codecs=opus',
+        codec,
         sample_rate: SAMPLE_RATE,
         // Where this recorder sits on the recording's timeline (#738).
         recorder_origin_s: recorderOrigin(),
@@ -189,16 +229,21 @@ export default function RecorderControl({
           speaker_role: a.role,
         }));
       }
-      sendControl(frame);
+      enqueue(() => sendControl(frame));
     }
-  }, [sessionId, start, sendControl, micAssignments, recorderOrigin]);
+  }, [sessionId, start, sendControl, micAssignments, recorderOrigin, enqueue]);
 
   const end = useCallback(async () => {
     elapsedAtStop.current = elapsedSeconds;
-    if (sendControl) {
-      sendControl({ type: 'stop' });
-    }
     await stop();
+    // The recorder's last chunk arrives during stop(), when `recording` is
+    // already false and the socket effect no longer forwards. Send it, then
+    // `stop`, through the same queue, so `stop` can't overtake audio or a
+    // restart's `start` still waiting to go.
+    forwardChunks();
+    if (sendControl) {
+      enqueue(() => sendControl({ type: 'stop' }));
+    }
     await uploader.finalise();
     if (recordingId) {
       try {
@@ -208,7 +253,7 @@ export default function RecorderControl({
         // they do. Throwing here would leave the UI stuck mid-stop.
       }
     }
-  }, [elapsedSeconds, stop, uploader, recordingId, sendControl]);
+  }, [elapsedSeconds, stop, uploader, recordingId, sendControl, forwardChunks, enqueue]);
 
   // In an effect, not during render: the bound handler only fires from a
   // timer, so it never needs a value newer than the last commit.
@@ -224,10 +269,14 @@ export default function RecorderControl({
   useEffect(() => {
     onRestarted(() => {
       if (!sendControl || !recordingId) return;
+      // The old recorders' last chunks first: they belong to the streams the
+      // server is about to end, not to the new ones (#751). The hook calls
+      // this after they arrived and before any new recorder's first chunk.
+      forwardChunks();
       const frame: Record<string, unknown> = {
         type: 'start',
         recording_id: recordingId,
-        codec: 'audio/webm;codecs=opus',
+        codec: codecRef.current ?? 'audio/webm;codecs=opus',
         sample_rate: SAMPLE_RATE,
         recorder_origin_s: recorderOrigin(),
       };
@@ -238,10 +287,10 @@ export default function RecorderControl({
           speaker_role: a.role,
         }));
       }
-      sendControl(frame);
+      enqueue(() => sendControl(frame));
     });
     return () => onRestarted(null);
-  }, [onRestarted, recorderOrigin, sendControl, recordingId, micAssignments]);
+  }, [onRestarted, recorderOrigin, sendControl, recordingId, micAssignments, forwardChunks, enqueue]);
 
   // A resync only restarts the recorder; the restart listener above sends start.
   useEffect(() => {
