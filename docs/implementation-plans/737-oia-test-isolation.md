@@ -93,6 +93,15 @@ default stays, for any module that imports `app.main` during collection.)*
   and the running `oia` container uses compose Redis, as #737 notes.
 - **D-2** covers whether to also stop the socket tests from leaving entries.
 
+*(Changed after code review of #745: A-1 was false. Compose publishes Redis
+on host port 6379 and the `oia` container uses DB 2 of it, so on a machine
+without a native Redis the global wipe would delete a live container's
+buffered backend writes. The wipe now deletes only this file's own tenants,
+and every drain goes through `own_only`, which refuses other tenants'
+entries so they are put back untouched. `pending_count` is checked as a
+change from its starting value. The watchdog's sweep still covers all of
+DB 2. Scoping it needs a production change, so it is left to #744.)*
+
 ### What this does not deliver
 
 - The 8 local failures that come from spaCy not being installed

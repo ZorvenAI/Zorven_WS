@@ -12,7 +12,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.logic.watchdog import _scan_and_close
+from app.cache.redis_manager import TenantKeys
+from app.logic.watchdog import KEY_PREFIX, _scan_and_close
 
 pytestmark = [pytest.mark.integration]
 
@@ -42,7 +43,7 @@ def mock_events():
 async def _write_session_with_heartbeat(
     redis_client, tenant_id: str, session_id: str, heartbeat: float
 ):
-    key = f"oia:v1:{tenant_id}:session:{session_id}"
+    key = TenantKeys(tenant_id).session(session_id)
     await redis_client.hset(key, "mode", "LIVE")
     await redis_client.hset(key, "last_heartbeat", str(heartbeat))
     await redis_client.expire(key, 3600)
@@ -52,7 +53,7 @@ async def _write_session_with_heartbeat(
 async def _write_session_without_heartbeat(
     redis_client, tenant_id: str, session_id: str
 ):
-    key = f"oia:v1:{tenant_id}:session:{session_id}"
+    key = TenantKeys(tenant_id).session(session_id)
     await redis_client.hset(key, "mode", "PREP")
     await redis_client.expire(key, 3600)
     return key
@@ -79,8 +80,10 @@ async def ids(redis_client):
     yield new
     for tenant_id, session_id in made:
         await redis_client.delete(
-            f"oia:v1:{tenant_id}:session:{session_id}",
-            f"oia:v1:{tenant_id}:watchdog:{session_id}",
+            TenantKeys(tenant_id).session(session_id),
+            # No TenantKeys builder: the watchdog formats its claim key
+            # itself (app/logic/watchdog.py), so this mirrors that.
+            f"{KEY_PREFIX}{tenant_id}:watchdog:{session_id}",
         )
 
 
@@ -158,17 +161,23 @@ async def test_watchdog_retains_heartbeat_on_finalize_failure(
     assert await redis_client.hget(key, "last_heartbeat") == str(stale_hb)
 
 
-async def test_watchdog_skips_summary_keys(redis_client, mock_backend, mock_events):
+async def test_watchdog_skips_summary_keys(
+    redis_client, mock_backend, mock_events, ids
+):
     """Summary keys should not be treated as sessions."""
-    key = "oia:v1:tenant-4:session:sess-4:summary"
-    await redis_client.set(key, "some-summary")
-    await redis_client.expire(key, 3600)
+    tenant_id, session_id = ids("summary")
+    key = TenantKeys(tenant_id).session(session_id) + ":summary"
+    await redis_client.set(key, "some-summary", ex=3600)
 
-    closed = await _scan_and_close(redis_client, mock_backend, mock_events, TIMEOUT_S)
+    try:
+        await _scan_and_close(redis_client, mock_backend, mock_events, TIMEOUT_S)
 
-    assert closed == 0
-
-    await redis_client.delete(key)
+        # Not `closed == 0`: the sweep covers all of DB 2 (#737).
+        finalised = _finalised(mock_backend)
+        assert all(t != tenant_id for t, _ in finalised), finalised
+        assert await redis_client.get(key) == "some-summary"
+    finally:
+        await redis_client.delete(key)
 
 
 async def test_a_wrong_type_key_does_not_end_the_sweep(
@@ -188,14 +197,14 @@ async def test_a_wrong_type_key_does_not_end_the_sweep(
     so a foreign key at this path is not something this service controls.
     """
     tenant = "wrongtype-t1"
-    bad_key = f"oia:v1:{tenant}:session:aaa-not-a-hash"
+    bad_key = TenantKeys(tenant).session("aaa-not-a-hash")
     await redis_client.set(bad_key, "test-data", ex=3600)
 
     stale = time.time() - (TIMEOUT_S + 60)
     good_key = await _write_session_with_heartbeat(
         redis_client, tenant, "zzz-stuck-after-the-bad-key", stale
     )
-    claim = f"oia:v1:{tenant}:watchdog:zzz-stuck-after-the-bad-key"
+    claim = f"{KEY_PREFIX}{tenant}:watchdog:zzz-stuck-after-the-bad-key"
     await redis_client.delete(claim)
 
     try:
