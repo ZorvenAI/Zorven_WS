@@ -45,8 +45,14 @@ export interface UseMultiMicRecorder {
   chunksRef: React.RefObject<TaggedChunk[]>;
   chunkCount: number;
   mimeType: string | null;
-  start: () => Promise<void>;
+  /** As `UseMeetingRecorder.start`: the mime type, or null if not recording. */
+  start: () => Promise<string | null>;
   stop: () => Promise<void>;
+  /**
+   * Restart every mic's recorder (fresh container headers). The old ones
+   * flush their last chunks first; the new ones start, and the
+   * `onRestarted` listener runs, only after all of them have (#751).
+   */
   restartAudio: () => void;
   /**
    * Recording time, by the audio clock, at which the MediaRecorder now
@@ -90,12 +96,44 @@ export function useMultiMicRecorder(
   const ticker = useRef<ReturnType<typeof setInterval> | null>(null);
   const nextIndex = useRef(0);
   const restartRef = useRef<(() => void) | null>(null);
+  /** Chunks from any other generation of recorders are dropped. */
+  const generationRef = useRef(0);
+  /** A restart is waiting for the old recorders' last chunks. */
+  const restarting = useRef(false);
 
   const readElapsed = useCallback(() => {
     const context = audioContext.current;
     if (!context) return 0;
     return Math.max(0, context.currentTime - startedAt.current);
   }, []);
+
+  /** As in useMeetingRecorder: keep the audio clock running (#751). */
+  const keepRunning = useCallback((context: AudioContext) => {
+    context.onstatechange = () => {
+      const now = context.state as string;
+      if (audioContext.current !== context) return;
+      if (now === 'suspended' || now === 'interrupted') {
+        context.resume().catch(() => {
+          // Not allowed without a user gesture: the ticker shows the stall.
+        });
+      }
+    };
+  }, []);
+
+  /** Push this recorder's chunks, tagged, while its generation is current. */
+  const collect = useCallback(
+    (recorder: MediaRecorder, streamIndex: number, gen: number) => {
+      recorder.ondataavailable = (event: BlobEvent) => {
+        if (!event.data || event.data.size === 0) return;
+        if (generationRef.current !== gen) return;
+        const index = nextIndex.current;
+        nextIndex.current += 1;
+        chunksRef.current.push({ blob: event.data, index, streamIndex });
+        setChunkCount((n) => n + 1);
+      };
+    },
+    [],
+  );
 
   const teardown = useCallback(() => {
     if (ticker.current) {
@@ -120,17 +158,19 @@ export function useMultiMicRecorder(
     if (!type) {
       setState('unsupported');
       setError(UNSUPPORTED_MESSAGE);
-      return;
+      return null;
     }
 
     if (devices.length === 0) {
       setState('unsupported');
       setError('No microphones assigned. Set up microphones first.');
-      return;
+      return null;
     }
 
     setState('requesting');
 
+    generationRef.current += 1;
+    const gen = generationRef.current;
     const opened: StreamHandle[] = [];
     for (const dev of devices) {
       let mediaStream: MediaStream;
@@ -144,19 +184,12 @@ export function useMultiMicRecorder(
         }
         setState('blocked');
         setError(BLOCKED_MESSAGE);
-        return;
+        return null;
       }
 
       const recorder = new MediaRecorder(mediaStream, { mimeType: type });
       const streamIndex = dev.streamIndex;
-
-      recorder.ondataavailable = (event: BlobEvent) => {
-        if (!event.data || event.data.size === 0) return;
-        const index = nextIndex.current;
-        nextIndex.current += 1;
-        chunksRef.current.push({ blob: event.data, index, streamIndex });
-        setChunkCount((n) => n + 1);
-      };
+      collect(recorder, streamIndex, gen);
 
       recorder.onerror = () => {
         const hasLiveTrack = mediaStream.getTracks().some((t) => t.readyState === 'live');
@@ -189,6 +222,7 @@ export function useMultiMicRecorder(
     }
     audioContext.current = context;
     startedAt.current = context.currentTime;
+    keepRunning(context);
 
     handles.current = opened;
     setMimeType(type);
@@ -201,7 +235,8 @@ export function useMultiMicRecorder(
     setState('recording');
     setElapsed(0);
     ticker.current = setInterval(() => setElapsed(readElapsed()), 200);
-  }, [devices, readElapsed]);
+    return type;
+  }, [devices, readElapsed, collect, keepRunning, teardown]);
 
   const stop = useCallback(async () => {
     const active = handles.current.filter((h) => h.recorder.state !== 'inactive');
@@ -253,41 +288,69 @@ export function useMultiMicRecorder(
   useEffect(() => teardown, [teardown]);
 
   const restartAudio = useCallback(() => {
-    if (state !== 'recording') return;
+    if (state !== 'recording' || restarting.current) return;
     const type = mimeType ?? supportedOpusMimeType();
     if (!type) return;
+    restarting.current = true;
 
-    originRef.current = readElapsed();
-    const replaced: StreamHandle[] = [];
-    for (const h of handles.current) {
-      if (h.recorder.state !== 'inactive') {
-        try { h.recorder.stop(); } catch { /* already stopped */ }
+    const old = handles.current;
+    const next = () => {
+      restarting.current = false;
+      // Stopped, or unmounted, while the old recorders flushed.
+      if (handles.current !== old) return;
+
+      // Only now: every old recorder's last chunk is already in the queue.
+      generationRef.current += 1;
+      const gen = generationRef.current;
+      originRef.current = readElapsed();
+      const replaced: StreamHandle[] = [];
+      for (const h of old) {
+        const newRec = new MediaRecorder(h.mediaStream, { mimeType: type });
+        const { streamIndex } = h;
+        collect(newRec, streamIndex, gen);
+        newRec.onerror = () => {
+          const hasLiveTrack = h.mediaStream.getTracks().some((t) => t.readyState === 'live');
+          if (hasLiveTrack && restartRef.current) {
+            restartRef.current();
+          } else {
+            setError('Recording interrupted — microphone became unavailable.');
+            setState('idle');
+            teardown();
+          }
+        };
+        newRec.start(TIMESLICE_MS);
+        replaced.push({ streamIndex, mediaStream: h.mediaStream, recorder: newRec });
       }
-      const newRec = new MediaRecorder(h.mediaStream, { mimeType: type });
-      const { streamIndex } = h;
-      newRec.ondataavailable = (event: BlobEvent) => {
-        if (!event.data || event.data.size === 0) return;
-        const index = nextIndex.current;
-        nextIndex.current += 1;
-        chunksRef.current.push({ blob: event.data, index, streamIndex });
-        setChunkCount((n) => n + 1);
-      };
-      newRec.onerror = () => {
-        const hasLiveTrack = h.mediaStream.getTracks().some((t) => t.readyState === 'live');
-        if (hasLiveTrack && restartRef.current) {
-          restartRef.current();
-        } else {
-          setError('Recording interrupted — microphone became unavailable.');
-          setState('idle');
-          teardown();
-        }
-      };
-      newRec.start(TIMESLICE_MS);
-      replaced.push({ streamIndex, mediaStream: h.mediaStream, recorder: newRec });
+      handles.current = replaced;
+      // In the same task as the start() calls: no chunk of a new recorder
+      // can reach the queue before the listener has queued its `start`.
+      restartedRef.current?.();
+    };
+
+    // Each old recorder's last chunk arrives just before its `stop` event.
+    // Without waiting, it reached the server after the new `start`, as the
+    // first bytes of a stream that must begin with a WebM header (#751).
+    const active = old.filter((h) => h.recorder.state !== 'inactive');
+    let pending = active.length;
+    const stopped = () => {
+      pending -= 1;
+      if (pending === 0) next();
+    };
+    if (pending === 0) {
+      next();
+      return;
     }
-    handles.current = replaced;
-    restartedRef.current?.();
-  }, [state, mimeType, teardown, readElapsed]);
+    for (const h of active) {
+      h.recorder.onstop = stopped;
+      try {
+        h.recorder.stop();
+      } catch {
+        // Already stopping: its stop event may never come.
+        h.recorder.onstop = null;
+        stopped();
+      }
+    }
+  }, [state, mimeType, teardown, readElapsed, collect]);
 
   useEffect(() => {
     restartRef.current = restartAudio;

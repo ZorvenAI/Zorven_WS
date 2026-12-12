@@ -79,9 +79,18 @@ export interface UseMeetingRecorder {
   /** Increments when a new chunk arrives — use as a dependency trigger. */
   chunkCount: number;
   mimeType: string | null;
-  start: () => Promise<void>;
+  /**
+   * The mime type now recording, or null if recording didn't start (refused
+   * codec, denied microphone). A caller must not announce a recording to
+   * the server on null (#751); the type is what it sends as the codec (#750).
+   */
+  start: () => Promise<string | null>;
   stop: () => Promise<void>;
-  /** Restart the MediaRecorder on the same stream (fresh container header). */
+  /**
+   * Restart the MediaRecorder on the same stream (fresh container header).
+   * The old recorder flushes its last chunk first; the new one starts, and
+   * the `onRestarted` listener runs, only after that (#751).
+   */
   restartAudio: () => void;
   /**
    * Recording time, by the audio clock, at which the MediaRecorder now
@@ -126,6 +135,8 @@ export function useMeetingRecorder(): UseMeetingRecorder {
   const nextIndex = useRef(0);
   const generationRef = useRef(0);
   const restartRef = useRef<(() => void) | null>(null);
+  /** A restart is waiting for the old recorder's last chunk. */
+  const restarting = useRef(false);
 
   /**
    * Elapsed comes from the audio clock, never from Date.now().
@@ -141,6 +152,24 @@ export function useMeetingRecorder(): UseMeetingRecorder {
     const context = audioContext.current;
     if (!context) return 0;
     return Math.max(0, context.currentTime - startedAt.current);
+  }, []);
+
+  /**
+   * Resume the audio clock whenever the browser suspends it mid-recording
+   * (#751): a suspended context's currentTime stops, so elapsed time and the
+   * next `recorder_origin_s` would fall behind the audio. Safari also uses
+   * `interrupted`, for a call or another app taking the audio session.
+   */
+  const keepRunning = useCallback((context: AudioContext) => {
+    context.onstatechange = () => {
+      const now = context.state as string;
+      if (audioContext.current !== context) return;
+      if (now === 'suspended' || now === 'interrupted') {
+        context.resume().catch(() => {
+          // Not allowed without a user gesture: the ticker shows the stall.
+        });
+      }
+    };
   }, []);
 
   const teardown = useCallback(() => {
@@ -165,7 +194,7 @@ export function useMeetingRecorder(): UseMeetingRecorder {
       // hour after the operator could have done anything about it.
       setState('unsupported');
       setError(UNSUPPORTED_MESSAGE);
-      return;
+      return null;
     }
 
     setState('requesting');
@@ -180,7 +209,7 @@ export function useMeetingRecorder(): UseMeetingRecorder {
       // even retry from, and the prompt will not reappear on its own.
       setState('blocked');
       setError(BLOCKED_MESSAGE);
-      return;
+      return null;
     }
 
     stream.current = granted;
@@ -205,6 +234,7 @@ export function useMeetingRecorder(): UseMeetingRecorder {
       await context.resume();
     }
     startedAt.current = context.currentTime;
+    keepRunning(context);
 
     const media = new MediaRecorder(granted, { mimeType: type });
     recorder.current = media;
@@ -248,7 +278,8 @@ export function useMeetingRecorder(): UseMeetingRecorder {
     setState('recording');
     setElapsed(0);
     ticker.current = setInterval(() => setElapsed(readElapsed()), 200);
-  }, [readElapsed, teardown]);
+    return type;
+  }, [readElapsed, teardown, keepRunning]);
 
   const stop = useCallback(async () => {
     const media = recorder.current;
@@ -314,47 +345,67 @@ export function useMeetingRecorder(): UseMeetingRecorder {
 
   const restartAudio = useCallback(() => {
     const currentStream = stream.current;
-    if (!currentStream || state !== 'recording') return;
-
-    const media = recorder.current;
-    if (media && media.state !== 'inactive') {
-      media.onstop = null;
-      media.stop();
-    }
+    if (!currentStream || state !== 'recording' || restarting.current) return;
 
     const type = mimeType ?? supportedOpusMimeType();
     if (!type) return;
+    restarting.current = true;
 
-    generationRef.current += 1;
-    const gen = generationRef.current;
+    const next = () => {
+      restarting.current = false;
+      // Stopped, or unmounted, while the old recorder flushed.
+      if (stream.current !== currentStream) return;
 
-    const newMedia = new MediaRecorder(currentStream, { mimeType: type });
-    recorder.current = newMedia;
+      // Only now: the old recorder's last chunk is already in the queue.
+      generationRef.current += 1;
+      const gen = generationRef.current;
 
-    newMedia.ondataavailable = (event: BlobEvent) => {
-      if (!event.data || event.data.size === 0) return;
-      if (generationRef.current !== gen) return;
-      const index = nextIndex.current;
-      nextIndex.current += 1;
-      chunksRef.current.push({ blob: event.data, index });
-      setChunkCount((n) => n + 1);
+      const newMedia = new MediaRecorder(currentStream, { mimeType: type });
+      recorder.current = newMedia;
+
+      newMedia.ondataavailable = (event: BlobEvent) => {
+        if (!event.data || event.data.size === 0) return;
+        if (generationRef.current !== gen) return;
+        const index = nextIndex.current;
+        nextIndex.current += 1;
+        chunksRef.current.push({ blob: event.data, index });
+        setChunkCount((n) => n + 1);
+      };
+
+      newMedia.onerror = () => {
+        const tracks = currentStream.getTracks();
+        const hasLiveTrack = tracks.some((t) => t.readyState === 'live');
+        if (hasLiveTrack && restartRef.current) {
+          restartRef.current();
+        } else {
+          setError('Recording interrupted — microphone became unavailable.');
+          setState('idle');
+          teardown();
+        }
+      };
+
+      originRef.current = readElapsed();
+      newMedia.start(TIMESLICE_MS);
+      // In the same task as start(): no chunk of the new recorder can reach
+      // the queue before the listener has queued its `start` frame.
+      restartedRef.current?.();
     };
 
-    newMedia.onerror = () => {
-      const tracks = currentStream.getTracks();
-      const hasLiveTrack = tracks.some((t) => t.readyState === 'live');
-      if (hasLiveTrack && restartRef.current) {
-        restartRef.current();
-      } else {
-        setError('Recording interrupted — microphone became unavailable.');
-        setState('idle');
-        teardown();
-      }
-    };
-
-    originRef.current = readElapsed();
-    newMedia.start(TIMESLICE_MS);
-    restartedRef.current?.();
+    const media = recorder.current;
+    if (media && media.state !== 'inactive') {
+      // A recorder's last chunk arrives just before its `stop` event. It used
+      // to be dropped, because the generation moved on before it arrived; and
+      // a chunk that did arrive late would reach the server after the new
+      // `start`, as the first bytes of a stream that must begin with a WebM
+      // header (#751). So the next recorder waits for the stop.
+      media.onstop = next;
+      media.stop();
+    } else {
+      // Already stopped (a MediaRecorder error): its final chunk, if the
+      // browser sends one, is dropped by the generation guard rather than
+      // arriving after the new `start`.
+      next();
+    }
   }, [state, mimeType, teardown, readElapsed]);
 
   useEffect(() => {
