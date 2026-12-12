@@ -15,14 +15,60 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
+import redis as redis_sync
 
 from app.cache.outbox import OutboxWriter, register_outbox_drain
-from app.cache.redis_manager import TTL_OUTBOX
+from app.cache.redis_manager import TTL_OUTBOX, TenantKeys
 from app.circuit_breaker.breaker import BreakerConfig, CircuitBreaker, State
 from app.services.backend_client import BackendClient
 
+from tests.conftest import REDIS_URL, redis_available
+
 TENANT = "t-outbox-1"
 TENANT_2 = "t-outbox-2"
+
+
+FAIL_TENANT = "t-outbox-fail"
+OK_TENANT = "t-outbox-ok"
+#: Every tenant these tests write. Nothing here may touch any other.
+OWN_TENANTS = frozenset({TENANT, TENANT_2, FAIL_TENANT, OK_TENANT})
+
+
+def own_only(replay_fn):
+    """Replay only this file's tenants; refuse everyone else's (#737).
+
+    `drain_all` drains every tenant's outbox, and the test Redis may be the one
+    a running `oia` container buffers real backend writes in: compose publishes
+    Redis on host port 6379, and OIA uses DB 2 of it. A refused entry is put
+    back at the head of its list, untouched and in order, so foreign entries
+    survive, and the drain's count covers only our own.
+    """
+
+    async def guarded(entry):
+        if entry.get("tenant_id") not in OWN_TENANTS:
+            return False
+        return await replay_fn(entry)
+
+    return guarded
+
+
+@pytest.fixture(autouse=True)
+def _clean_own_outboxes(request):
+    """Start each integration test without our own leftovers (#737): a killed
+    run's entries would otherwise inflate the next run's counts. Only our
+    tenants: an earlier version wiped every tenant's outbox, which on a shared
+    Redis would have deleted a live container's buffered writes."""
+    if request.node.get_closest_marker("integration") is None or not redis_available():
+        yield
+        return
+    # Synchronous: an async fixture can't resolve live_redis from inside the
+    # running loop, and this only has to finish before the test starts.
+    conn = redis_sync.from_url(REDIS_URL)
+    try:
+        conn.delete(*(TenantKeys(t).backend_outbox() for t in OWN_TENANTS))
+    finally:
+        conn.close()
+    yield
 
 
 def breaker(**overrides) -> CircuitBreaker:
@@ -130,7 +176,7 @@ async def test_drain_replays_entries_fifo(live_redis):
             method="PATCH", path="/second/", payload={}, tenant_id=TENANT
         )
 
-        count = await outbox.drain_all(replay_fn)
+        count = await outbox.drain_all(own_only(replay_fn))
 
         assert count == 2
         assert replayed[0]["path"] == "/first/"
@@ -157,7 +203,7 @@ async def test_drain_stops_on_replay_failure(live_redis):
         await outbox.enqueue(method="POST", path="/b/", payload={}, tenant_id=TENANT)
         await outbox.enqueue(method="POST", path="/c/", payload={}, tenant_id=TENANT)
 
-        count = await outbox.drain_all(replay_fn)
+        count = await outbox.drain_all(own_only(replay_fn))
 
         assert count == 1
         key = live_redis.keys_for(TENANT).backend_outbox()
@@ -238,7 +284,7 @@ async def test_drain_covers_multiple_tenants(live_redis):
         await outbox.enqueue(method="POST", path="/a/", payload={}, tenant_id=TENANT)
         await outbox.enqueue(method="POST", path="/b/", payload={}, tenant_id=TENANT_2)
 
-        count = await outbox.drain_all(replay_fn)
+        count = await outbox.drain_all(own_only(replay_fn))
 
         assert count == 2
         assert set(replayed) == {TENANT, TENANT_2}
@@ -253,8 +299,6 @@ async def test_drain_covers_multiple_tenants(live_redis):
 async def test_drain_continues_to_next_tenant_on_failure(live_redis):
     """A replay failure for one tenant must not block other tenants."""
     outbox = OutboxWriter(live_redis)
-    FAIL_TENANT = "t-outbox-fail"
-    OK_TENANT = "t-outbox-ok"
 
     async def replay_fn(entry):
         return entry["tenant_id"] != FAIL_TENANT
@@ -265,9 +309,9 @@ async def test_drain_continues_to_next_tenant_on_failure(live_redis):
         )
         await outbox.enqueue(method="POST", path="/b/", payload={}, tenant_id=OK_TENANT)
 
-        count = await outbox.drain_all(replay_fn)
+        count = await outbox.drain_all(own_only(replay_fn))
 
-        assert count >= 1
+        assert count == 1
         ok_key = live_redis.keys_for(OK_TENANT).backend_outbox()
         assert await live_redis.client.llen(ok_key) == 0
 
@@ -311,7 +355,7 @@ async def test_corrupt_entry_is_skipped(live_redis):
         await live_redis.client.rpush(key, "not-valid-json")
         await outbox.enqueue(method="POST", path="/good/", payload={}, tenant_id=TENANT)
 
-        count = await outbox.drain_all(replay_fn)
+        count = await outbox.drain_all(own_only(replay_fn))
 
         assert count == 1
         assert replayed[0]["path"] == "/good/"
@@ -327,11 +371,14 @@ async def test_pending_count(live_redis):
     outbox = OutboxWriter(live_redis)
 
     try:
+        # pending_count spans every tenant, so measure our change to it: the
+        # test Redis may hold other tenants' entries (#737).
+        before = await outbox.pending_count()
         await outbox.enqueue(method="POST", path="/a/", payload={}, tenant_id=TENANT)
         await outbox.enqueue(method="POST", path="/b/", payload={}, tenant_id=TENANT_2)
 
         total = await outbox.pending_count()
-        assert total == 2
+        assert total == before + 2
     finally:
         await _cleanup_outbox(live_redis, TENANT, TENANT_2)
 
@@ -344,7 +391,12 @@ async def test_concurrent_drain_is_rejected(live_redis):
     outbox = OutboxWriter(live_redis)
     outbox._draining = True
 
-    count = await outbox.drain_all(lambda e: True)
+    async def replay_fn(entry):
+        return True
+
+    # Guarded too: if the concurrency guard broke, this would drain every
+    # tenant on the test Redis.
+    count = await outbox.drain_all(own_only(replay_fn))
     assert count == 0
 
     outbox._draining = False
@@ -520,7 +572,7 @@ async def test_full_outbox_lifecycle(live_redis, django_stub):
         brk.reset()
         assert brk.state is State.CLOSED
 
-        count = await outbox.drain_all(client.replay_entry)
+        count = await outbox.drain_all(own_only(client.replay_entry))
 
         assert count == 2
         assert len(django_stub["requests"]) == 2
@@ -543,7 +595,7 @@ async def test_register_outbox_drain_fires_on_close(live_redis, django_stub):
     brk = breaker(failure_threshold=1)
     client = BackendClient(django_stub["url"], "tok", breaker=brk, outbox=outbox)
 
-    register_outbox_drain(brk, outbox, client.replay_entry)
+    register_outbox_drain(brk, outbox, own_only(client.replay_entry))
 
     try:
         brk.record_failure()

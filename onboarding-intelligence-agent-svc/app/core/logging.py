@@ -14,7 +14,7 @@ from typing import cast
 import structlog
 
 
-def configure_logging(level: str = "INFO") -> None:
+def configure_logging(level: str = "INFO", *, cache_loggers: bool = True) -> None:
     """Install the JSON renderer for both structlog and stdlib logging."""
     logging.basicConfig(
         format="%(message)s",
@@ -35,7 +35,7 @@ def configure_logging(level: str = "INFO") -> None:
             getattr(logging, level.upper(), logging.INFO)
         ),
         logger_factory=structlog.PrintLoggerFactory(),
-        cache_logger_on_first_use=True,
+        cache_logger_on_first_use=cache_loggers,
     )
 
 

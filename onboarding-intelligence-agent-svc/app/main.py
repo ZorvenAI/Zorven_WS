@@ -37,7 +37,7 @@ from app.skills.registry import SkillRegistry
 from app.messaging.provision import provision, verify
 
 settings = get_settings()
-configure_logging(settings.LOG_LEVEL)
+configure_logging(settings.LOG_LEVEL, cache_loggers=settings.LOG_CACHE)
 configure_telemetry(settings.OTEL_EXPORTER_ENDPOINT)
 logger = get_logger(__name__)
 

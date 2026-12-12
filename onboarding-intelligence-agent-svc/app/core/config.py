@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     HOST: str = "0.0.0.0"
     PORT: int = 8120
     LOG_LEVEL: str = "INFO"
+    #: structlog's cache_logger_on_first_use. On in production; the test suite
+    #: turns it off so capture_logs sees loggers already used elsewhere (#737).
+    LOG_CACHE: bool = True
 
     # ── Redis (ERRATA-01: DB 2, not 27) ──────────────────────
     REDIS_URL: str = "redis://localhost:6379/2"
