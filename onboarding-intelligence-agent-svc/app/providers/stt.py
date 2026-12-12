@@ -132,6 +132,12 @@ def _ended(task: asyncio.Task[_WorkerEnd]) -> _WorkerEnd:
 #: restart the recorder into the same race, in a loop. Mid-recorder audio has
 #: no header at all, so this only delays its resync by a few chunks.
 WEBM_LEAD_IN_CHUNKS = 8
+#: Hard caps on that scan, whatever a header split across chunks suggests:
+#: without them a client could keep "maybe a header" true forever and grow
+#: the buffer without bound. ~100 B per MediaRecorder chunk, so both are
+#: far above anything a browser sends ahead of its header.
+WEBM_LEAD_IN_MAX_BYTES = 64 * 1024
+WEBM_LEAD_IN_MAX_CHUNKS = 2 * WEBM_LEAD_IN_CHUNKS
 
 
 async def _starting_at_webm_header(
@@ -168,6 +174,8 @@ async def _starting_at_webm_header(
             head = bytes(buf[at:])
             break
         if chunks >= WEBM_LEAD_IN_CHUNKS and not need_more:
+            break
+        if len(buf) > WEBM_LEAD_IN_MAX_BYTES or chunks >= WEBM_LEAD_IN_MAX_CHUNKS:
             break
     if at is None:
         logger.info("stt_webm_join_without_header", head_bytes=len(buf))

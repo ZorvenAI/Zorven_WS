@@ -34,6 +34,7 @@ from app.circuit_breaker.breaker import BreakerRegistry, CircuitBreaker, State
 from app.providers.stt import (
     DEPENDENCY,
     WEBM_LEAD_IN_CHUNKS,
+    WEBM_LEAD_IN_MAX_CHUNKS,
     FakeSTTAdapter,
     GoogleSTTAdapter,
     STTUnavailable,
@@ -136,6 +137,25 @@ async def test_a_stale_chunk_ahead_of_the_header_is_skipped_not_resynced():
 
     assert raised.value.resync is False
     assert isinstance(raised.value.__cause__, FileNotFoundError)
+
+
+@pytest.mark.unit
+async def test_a_header_that_is_never_finished_cannot_grow_the_buffer():
+    """Every chunk ends in the first bytes of an EBML ID, so the scan always
+    sees "maybe a header". It must still give up at its cap and resync."""
+    teaser = b"\x00" * 100 + b"\x1a\x45\xdf"
+    adapter = _adapter(_breaker())
+
+    async def endless() -> AsyncIterator[bytes]:
+        for _ in range(WEBM_LEAD_IN_MAX_CHUNKS * 10):
+            yield teaser
+
+    with pytest.raises(STTUnavailable) as raised:
+        async for _ in adapter.stream(endless(), codec=WEBM):
+            pass
+
+    assert raised.value.resync is True
+    assert adapter._client is None
 
 
 @pytest.mark.unit
