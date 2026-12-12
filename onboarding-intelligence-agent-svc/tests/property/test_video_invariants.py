@@ -13,6 +13,11 @@ import io
 
 import pytest
 from hypothesis import given, settings
+
+# deadline=None throughout: each example encodes up to 20 PNG frames, which
+# overran Hypothesis's 200 ms default when the full suite loaded the machine
+# (test_reduction_ratio_bounds failed 2 runs in ~10, never on its own). The
+# properties are about values, not speed.
 from hypothesis import strategies as st
 from PIL import Image
 
@@ -49,7 +54,7 @@ def _frame_bytes(r: int = 128, g: int = 128, b: int = 128) -> bytes:
         max_size=10,
     ),
 )
-@settings(max_examples=50)
+@settings(max_examples=50, deadline=None)
 def test_merged_text_no_duplicate_lines(texts, timestamps):
     """No line appears more than once in merged output."""
     n = min(len(texts), len(timestamps))
@@ -87,7 +92,7 @@ def test_merged_text_no_duplicate_lines(texts, timestamps):
         max_size=5,
     ),
 )
-@settings(max_examples=50)
+@settings(max_examples=50, deadline=None)
 def test_every_line_has_timestamp_prefix(texts):
     """Every non-empty line starts with [MM:SS]."""
     results = [
@@ -116,7 +121,7 @@ def test_every_line_has_timestamp_prefix(texts):
     n_frames=st.integers(min_value=0, max_value=20),
     threshold=st.integers(min_value=1, max_value=64),
 )
-@settings(max_examples=50)
+@settings(max_examples=50, deadline=None)
 def test_reduction_ratio_bounds(n_frames, threshold):
     """reduction_ratio is always in [0.0, 1.0]."""
     frames = [
@@ -137,7 +142,7 @@ def test_reduction_ratio_bounds(n_frames, threshold):
     n_frames=st.integers(min_value=0, max_value=20),
     threshold=st.integers(min_value=1, max_value=64),
 )
-@settings(max_examples=50)
+@settings(max_examples=50, deadline=None)
 def test_dedup_never_increases_count(n_frames, threshold):
     """Frame count after dedup <= frame count before."""
     frames = [

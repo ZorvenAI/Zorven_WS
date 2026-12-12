@@ -28,7 +28,12 @@ from app.circuit_breaker.breaker import (
     CircuitBreakerOpen,
 )
 from app.core.logging import get_logger
-from app.providers.webm import WebMClusterTracker
+from app.providers.webm import (
+    EBML_ID,
+    WebMClusterTracker,
+    _NeedMore,
+    is_webm_header,
+)
 
 logger = get_logger(__name__)
 
@@ -118,6 +123,87 @@ def _ended(task: asyncio.Task[_WorkerEnd]) -> _WorkerEnd:
     if task.cancelled():
         return _WorkerEnd(error=None, produced=False)
     return task.result()
+
+
+#: Chunks a new WebM stream may carry before its EBML header (#746 review).
+#: A browser still running pre-#751 code sends each chunk when its async blob
+#: read finishes, so the old recorder's last chunk or two can follow the new
+#: `start`. Those are skipped rather than answered with a resync, which would
+#: restart the recorder into the same race, in a loop. Mid-recorder audio has
+#: no header at all, so this only delays its resync by a few chunks.
+WEBM_LEAD_IN_CHUNKS = 8
+#: Hard caps on that scan, whatever a header split across chunks suggests:
+#: without them a client could keep "maybe a header" true forever and grow
+#: the buffer without bound. ~100 B per MediaRecorder chunk, so both are
+#: far above anything a browser sends ahead of its header.
+WEBM_LEAD_IN_MAX_BYTES = 64 * 1024
+WEBM_LEAD_IN_MAX_CHUNKS = 2 * WEBM_LEAD_IN_CHUNKS
+
+
+async def _starting_at_webm_header(
+    audio: AsyncIterator[bytes],
+) -> AsyncIterator[bytes] | None:
+    """``audio`` from its WebM EBML header on (#746); None if it ends before
+    any byte arrives.
+
+    A new STT loop gets the recorder's audio mid-stream after a RECORD_ONLY
+    recovery or on a reconnected socket: no init segment, so Google can't
+    decode it, and its times would be off by the unknown media position.
+    Raise ``resync`` before any stream opens instead: the browser restarts
+    its recorder, and the new ``start`` carries that recorder's origin
+    (#738). Up to ``WEBM_LEAD_IN_CHUNKS`` chunks ahead of the header are
+    dropped. MediaRecorder's first chunk always starts with the header.
+    """
+    buf = bytearray()
+    it = audio.__aiter__()
+    chunks = 0
+    at: int | None = None
+    head = b""
+    while True:
+        try:
+            buf.extend(await it.__anext__())
+        except StopAsyncIteration:
+            if not buf:
+                return None
+            break
+        chunks += 1
+        at, need_more = _find_webm_header(buf)
+        if at is not None:
+            if at:
+                logger.info("stt_webm_lead_in_skipped", skipped_bytes=at)
+            head = bytes(buf[at:])
+            break
+        if chunks >= WEBM_LEAD_IN_CHUNKS and not need_more:
+            break
+        if len(buf) > WEBM_LEAD_IN_MAX_BYTES or chunks >= WEBM_LEAD_IN_MAX_CHUNKS:
+            break
+    if at is None:
+        logger.info("stt_webm_join_without_header", head_bytes=len(buf))
+        raise STTUnavailable("WebM audio joined mid-recorder", resync=True)
+
+    async def _replayed() -> AsyncIterator[bytes]:
+        yield head
+        async for chunk in it:
+            yield chunk
+
+    return _replayed()
+
+
+def _find_webm_header(buf: bytes | bytearray) -> tuple[int | None, bool]:
+    """(offset of the first WebM EBML header, or None; whether the bytes
+    end inside a possible header, so more are needed to tell)."""
+    i = buf.find(EBML_ID)
+    while i != -1:
+        try:
+            if is_webm_header(buf, i):
+                return i, False
+        except _NeedMore:
+            return None, True
+        i = buf.find(EBML_ID, i + 1)
+    # The ID itself may be split across chunks.
+    tail = bytes(buf[-(len(EBML_ID) - 1) :])
+    partial = any(EBML_ID.startswith(tail[k:]) for k in range(len(tail)))
+    return None, partial
 
 
 @dataclass
@@ -299,6 +385,14 @@ class GoogleSTTAdapter(STTAdapter):
     ) -> AsyncIterator[STTResult]:
         if not self.configured:
             raise STTUnavailable("no GCP project configured for STT")
+
+        if "webm" in codec.lower():
+            # Before the breaker: audio joined mid-recorder is not Google's
+            # failure, and must not use up a half-open trial either.
+            joined = await _starting_at_webm_header(audio)
+            if joined is None:
+                return  # no audio at all: nothing to transcribe
+            audio = joined
 
         try:
             self._breaker.before_call()
