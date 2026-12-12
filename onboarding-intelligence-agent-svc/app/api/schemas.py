@@ -281,7 +281,14 @@ class StreamDescriptor(BaseModel):
 
 
 class StartFrame(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    #: The one client frame that ignores unknown fields, unlike every other
+    #: frame here. A rejected `start` means no STT task and no transcript for
+    #: the whole meeting, with nothing on the operator's screen. The frontend
+    #: and this service deploy separately, and a GCP deploy skips a service
+    #: that fails, so a frontend that adds a field must not be able to stop
+    #: transcription on an OIA that hasn't learned it yet (#738). The handler
+    #: logs the ignored names. Known fields are validated exactly as before.
+    model_config = ConfigDict(extra="ignore")
 
     type: Literal[ClientFrameType.START] = ClientFrameType.START
     recording_id: str

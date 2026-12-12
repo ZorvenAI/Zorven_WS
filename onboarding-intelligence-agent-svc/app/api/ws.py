@@ -1622,6 +1622,12 @@ async def _handle_control(
                 logger.info("live_start_malformed")
                 return
 
+        ignored = sorted(set(frame) - set(StartFrame.model_fields))
+        if ignored:
+            # Names only, never values: a newer client sent fields this
+            # service doesn't know yet. Transcription goes ahead (#738).
+            logger.warning("live_start_fields_ignored", fields=ignored[:10])
+
         # Guard: if STT streams are already running, reject the duplicate
         # start — unless they are all dead (post-resync). In that case tear
         # down the stale entries so a fresh start can proceed.

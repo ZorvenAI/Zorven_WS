@@ -212,3 +212,36 @@ def test_an_origin_is_accepted_exactly_when_it_is_a_real_recording_time(value):
     else:
         with pytest.raises(ValidationError):
             StartFrame.model_validate(frame)
+
+
+# ── A newer client must not be able to stop transcription ────────────
+
+
+@pytest.mark.unit
+def test_start_ignores_a_field_it_does_not_know():
+    """#749 review: with `extra="forbid"`, a frontend that deployed ahead of
+    this service had every `start` rejected, and no transcript at all."""
+    frame = json.loads(_start(recorder_origin_s=3.0))
+    frame["field_from_the_future"] = {"x": 1}
+    start = StartFrame.model_validate(frame)
+    assert start.recorder_origin_s == 3.0
+    assert "field_from_the_future" not in start.model_dump()
+
+
+@pytest.mark.unit
+def test_known_fields_are_still_validated():
+    frame = json.loads(_start())
+    frame["sample_rate"] = "not a number"
+    with pytest.raises(ValidationError):
+        StartFrame.model_validate(frame)
+
+
+@pytest.mark.integration
+def test_a_start_with_an_unknown_field_still_transcribes(live, redis_client):
+    sock_client, session_id = live
+    sid = session_id("future-field")
+    with open_socket(sock_client, session_id=sid) as socket:
+        socket.send_text(_start(recorder_origin_s=7.0, field_from_the_future=True))
+        final = _first_final(redis_client, sid)
+
+    assert final["t_start"] == pytest.approx(EVENT["t_start"] + 7.0)
