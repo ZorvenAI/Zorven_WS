@@ -50,12 +50,19 @@ async def _scan_and_close(
     backend: "BackendClient",
     events: "EventEmitter",
     timeout_s: float,
+    *,
+    pattern: str = SESSION_PATTERN,
 ) -> int:
-    """One scan pass. Returns the number of sessions closed."""
+    """One scan pass. Returns the number of sessions closed.
+
+    ``pattern`` narrows the sweep. Production always uses the default; a
+    test passes its own tenant's ``oia:v1:<tenant>:session:*`` so it can't
+    finalise another tenant's session on a shared Redis (#744).
+    """
     closed = 0
     cursor: int = 0
     while True:
-        cursor, keys = await redis.scan(cursor=cursor, match=SESSION_PATTERN, count=100)
+        cursor, keys = await redis.scan(cursor=cursor, match=pattern, count=100)
         for raw_key in keys:
             key = raw_key.decode() if isinstance(raw_key, bytes) else raw_key
             parsed = _parse_session_key(key)

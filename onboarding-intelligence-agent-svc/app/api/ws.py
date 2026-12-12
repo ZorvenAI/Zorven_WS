@@ -1515,6 +1515,34 @@ async def _send_degraded_frame(
         pass
 
 
+async def _end_running_streams(
+    queues: dict[int, asyncio.Queue[bytes | None]],
+    tasks: dict[int, asyncio.Task[None]],
+    *,
+    timeout_s: float = 5.0,
+) -> None:
+    """End every still-running multi-mic STT stream (#748).
+
+    End of audio first, so each stream flushes the finals for audio it was
+    already fed; cancel one that hasn't finished within ``timeout_s``.
+    """
+    for q in list(queues.values()):
+        q.put_nowait(None)
+    for t in tasks.values():
+        if t.done():
+            continue
+        try:
+            await asyncio.wait_for(asyncio.shield(t), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            t.cancel()
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001 - the stream logs its own failure
+            pass
+
+
 async def _cancel_recovery(stt_state: dict[str, Any]) -> None:
     """Cancel a pending recovery task and clear its slot."""
     recovery = stt_state.get("recovery_task")
@@ -1636,10 +1664,9 @@ async def _handle_control(
         if existing_sq or existing_aq is not None:
             # Check if all stream tasks are actually done (post-resync).
             all_done = True
+            existing_tasks: dict[int, asyncio.Task[None]] = {}
             if existing_sq:
-                existing_tasks: dict[int, asyncio.Task[None]] = stt_state.get(
-                    "stream_tasks", {}
-                )
+                existing_tasks = stt_state.get("stream_tasks") or {}
                 all_done = (
                     all(t.done() for t in existing_tasks.values())
                     if existing_tasks
@@ -1650,7 +1677,20 @@ async def _handle_control(
                 all_done = existing_task is not None and existing_task.done()
 
             if not all_done:
-                return
+                ended = [i for i, t in existing_tasks.items() if t.done()]
+                if not ended:
+                    return
+                # Multi-mic: one stream ended and asked for a resync, but the
+                # browser's restartAudio() restarts every recorder. The
+                # others are still being fed the old recorders' audio; end
+                # them too, so every stream restarts on the new origin
+                # rather than the new start being ignored (#748).
+                logger.info(
+                    "stt_resync_restarting_running_streams",
+                    ended=len(ended),
+                    running=len(existing_tasks) - len(ended),
+                )
+                await _end_running_streams(existing_sq or {}, existing_tasks)
 
             # Stale streams — clean up so the new start can proceed.
             # Preserve the elapsed time so post-resync timestamps stay

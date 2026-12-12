@@ -28,7 +28,7 @@ from app.circuit_breaker.breaker import (
     CircuitBreakerOpen,
 )
 from app.core.logging import get_logger
-from app.providers.webm import WebMClusterTracker
+from app.providers.webm import EBML_ID, WebMClusterTracker
 
 logger = get_logger(__name__)
 
@@ -118,6 +118,40 @@ def _ended(task: asyncio.Task[_WorkerEnd]) -> _WorkerEnd:
     if task.cancelled():
         return _WorkerEnd(error=None, produced=False)
     return task.result()
+
+
+async def _starting_at_webm_header(
+    audio: AsyncIterator[bytes],
+) -> AsyncIterator[bytes] | None:
+    """``audio`` unchanged, if it starts with a WebM EBML header (#746);
+    None if it ends before any byte arrives.
+
+    A new STT loop gets the recorder's audio mid-stream after a RECORD_ONLY
+    recovery or on a reconnected socket: no init segment, so Google can't
+    decode it, and its times would be off by the unknown media position.
+    Raise ``resync`` before any stream opens instead: the browser restarts
+    its recorder, and the new ``start`` carries that recorder's origin
+    (#738). MediaRecorder's first chunk always starts with the header.
+    """
+    head = bytearray()
+    it = audio.__aiter__()
+    while len(head) < len(EBML_ID):
+        try:
+            head.extend(await it.__anext__())
+        except StopAsyncIteration:
+            break
+    if not head:
+        return None
+    if not head.startswith(EBML_ID[: len(head)]):
+        logger.info("stt_webm_join_without_header", head_bytes=len(head))
+        raise STTUnavailable("WebM audio joined mid-recorder", resync=True)
+
+    async def _replayed() -> AsyncIterator[bytes]:
+        yield bytes(head)
+        async for chunk in it:
+            yield chunk
+
+    return _replayed()
 
 
 @dataclass
@@ -299,6 +333,14 @@ class GoogleSTTAdapter(STTAdapter):
     ) -> AsyncIterator[STTResult]:
         if not self.configured:
             raise STTUnavailable("no GCP project configured for STT")
+
+        if "webm" in codec.lower():
+            # Before the breaker: audio joined mid-recorder is not Google's
+            # failure, and must not use up a half-open trial either.
+            joined = await _starting_at_webm_header(audio)
+            if joined is None:
+                return  # no audio at all: nothing to transcribe
+            audio = joined
 
         try:
             self._breaker.before_call()

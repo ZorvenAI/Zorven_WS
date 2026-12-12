@@ -164,6 +164,8 @@ Providers wrap dependencies: `app/providers/tavily.py` and `app/providers/llm.py
 - A rollover whose **incoming** stream dies during the overlap is aborted: the outgoing stream keeps serving, the death is charged to the budget, and the next rollover waits out its backoff.
 - Audio ending while a failed stream is unreplaced (mid-backoff) raises the stream's error, so the breaker records a failure rather than a success.
 - LINEAR16 has no in-adapter recovery: a stream that ends cleanly raises `resync`, one that fails raises its error (a breaker failure, RECORD_ONLY).
+- **WebM must start with its EBML header (#746).** `stream()` checks the first bytes before the breaker: anything else (a reconnected socket, the loop a RECORD_ONLY recovery starts) is mid-recorder audio, so it raises `resync` with no Google stream opened and no breaker failure. The browser restarts its recorder and the new `start` carries its origin (#738). The browser must therefore never let an old recorder's chunk reach the socket after the new `start`; `RecorderControl` sends audio and `start` through one ordered queue (#751).
+- **Multi-mic `start` (#748):** a `start` while every stream still runs is a duplicate and ignored; one that arrives after any stream ended ends the rest (end-of-audio, then cancel after 5 s) and restarts them all, because the browser's `restartAudio()` restarts every recorder.
 
 ## PREP: how a turn becomes research (C-02)
 
