@@ -28,6 +28,7 @@ import type { UseMeetingRecorder } from '@/hooks/useMeetingRecorder';
 import { useMultiMicRecorder } from '@/hooks/useMultiMicRecorder';
 import {
   BLOCKED_MESSAGE,
+  RESTART_FLUSH_TIMEOUT_MS,
   TIMESLICE_MS,
   UNSUPPORTED_MESSAGE,
   useMeetingRecorder,
@@ -72,9 +73,12 @@ class FakeMediaRecorder {
    * before its `stop` event and after the call returns. 0: no last chunk.
    */
   static finalBytes = 0;
+  /** A browser that never delivers the stop event. */
+  static swallowStop = false;
 
   stop() {
     this.state = 'inactive';
+    if (FakeMediaRecorder.swallowStop) return;
     // A promise, not queueMicrotask: Jest's fake timers fake that one.
     void Promise.resolve().then(() => {
       if (FakeMediaRecorder.finalBytes > 0) this.emit(FakeMediaRecorder.finalBytes);
@@ -139,6 +143,7 @@ beforeEach(() => {
   FakeMediaRecorder.supported = ['audio/webm;codecs=opus'];
   FakeMediaRecorder.instances = [];
   FakeMediaRecorder.finalBytes = 0;
+  FakeMediaRecorder.swallowStop = false;
   FakeAudioContext.now = 0;
   FakeAudioContext.instances = [];
   FakeAudioContext.closed = 0;
@@ -812,7 +817,7 @@ describe('#751 · recorder robustness', () => {
     const resync: { current: (() => void) | null } = { current: null };
     const mics = [
       { deviceId: 'a', streamIndex: 0, label: 'Host', role: 'operator' as const },
-      { deviceId: 'b', streamIndex: 1, label: 'Guest', role: 'client' as const },
+      { deviceId: 'b', streamIndex: 1, label: 'Guest', role: 'participant' as const },
     ];
     const user = userEvent.setup();
     render(
@@ -883,5 +888,167 @@ describe('#751 · recorder robustness', () => {
     });
 
     expect(context.resumed).toBe(1);
+  });
+});
+
+
+describe('#751 review · stopping and failing mid-restart', () => {
+  function renderWired(extra: Partial<Parameters<typeof RecorderControl>[0]> = {}) {
+    const { log, sendControl, sendBinary } = wire();
+    const stops: number[] = [];
+    const resync: { current: (() => void) | null } = { current: null };
+    render(
+      <RecorderControl
+        consentGranted
+        sessionId="751"
+        sendControl={(frame) => {
+          if (frame.type === 'stop') stops.push(log.length);
+          sendControl(frame);
+        }}
+        sendBinary={sendBinary}
+        onResyncRef={resync}
+        uploader={noUploads}
+        {...extra}
+      />,
+    );
+    return { log, stops, resync };
+  }
+
+  it('a normal stop sends the last chunk, then stop', async () => {
+    const { log, stops } = renderWired();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /start recording/i }));
+    await act(async () => {
+      latest().emit(3);
+    });
+
+    FakeMediaRecorder.finalBytes = 5;
+    await user.click(screen.getByRole('button', { name: /stop recording/i }));
+
+    await waitFor(() => expect(stops).toHaveLength(1));
+    expect(describeLog(log)).toEqual(['start@0', 'audio:3', 'audio:5']);
+    expect(stops).toEqual([3]); // after all three
+  });
+
+  it('stop during a restart keeps the last chunk and starts no new recorder', async () => {
+    const { log, stops, resync } = renderWired();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /start recording/i }));
+    await waitFor(() => expect(log).toHaveLength(1));
+
+    FakeMediaRecorder.finalBytes = 5;
+    FakeMediaRecorder.swallowStop = true; // hold the restart open
+    await act(async () => {
+      resync.current?.();
+    });
+    const old = latest();
+    FakeMediaRecorder.swallowStop = false;
+    // stop() now waits for the old recorder to flush.
+    await user.click(screen.getByRole('button', { name: /stop recording/i }));
+    await act(async () => {
+      old.emit(5); // the old recorder's last chunk, then its stop event
+      old.onstop?.();
+    });
+
+    await waitFor(() => expect(stops).toHaveLength(1));
+    expect(FakeMediaRecorder.instances).toHaveLength(1);
+    expect(describeLog(log)).toEqual(['start@0', 'audio:5']);
+    expect(stops).toEqual([2]);
+    expect(screen.getByRole('button', { name: /start recording/i })).toBeInTheDocument();
+  });
+
+  it('a mic unplugged during a restart stops the recording, visibly', async () => {
+    const track = { stop: () => {}, readyState: 'live' as string };
+    grant = async () => ({ getTracks: () => [track] });
+    const { resync } = renderWired();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /start recording/i }));
+
+    FakeMediaRecorder.swallowStop = true;
+    await act(async () => {
+      resync.current?.();
+    });
+    track.readyState = 'ended';
+    await act(async () => {
+      latest().onstop?.();
+    });
+
+    expect(await screen.findByText(/microphone became unavailable/i)).toBeInTheDocument();
+    expect(FakeMediaRecorder.instances).toHaveLength(1);
+    expect(screen.getByRole('button', { name: /start recording/i })).toBeInTheDocument();
+  });
+
+  it('a stop event that never comes does not block every later restart', async () => {
+    jest.useFakeTimers();
+    try {
+      const { result } = renderHook(() => useMeetingRecorder());
+      await act(() => result.current.start());
+      FakeMediaRecorder.swallowStop = true;
+      await act(async () => {
+        result.current.restartAudio();
+      });
+      expect(FakeMediaRecorder.instances).toHaveLength(1);
+
+      await act(async () => {
+        jest.advanceTimersByTime(RESTART_FLUSH_TIMEOUT_MS);
+      });
+
+      expect(FakeMediaRecorder.instances).toHaveLength(2);
+      expect(latest().state).toBe('recording');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('the uploader still gets every chunk while the socket is live', async () => {
+    /**
+     * The socket effect used to null each chunk's blob in the same commit
+     * the chunk arrived, before the uploader's absorb() (declared later, so
+     * run later) saw it: nothing reached GCS while the socket was connected.
+     */
+    const puts: number[] = [];
+    global.fetch = jest.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/upload-session/')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ session_url: 'https://gcs.test/session-1' }),
+          text: async () => '',
+        } as unknown as Response;
+      }
+      if (init?.method === 'PUT') puts.push((init.body as Blob).size);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({}),
+        text: async () => '',
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+    localStorage.setItem('access_token', 'test-token');
+    try {
+      const { log } = wire();
+      render(
+        <RecorderControl
+          consentGranted
+          sessionId="751"
+          sendControl={() => {}}
+          sendBinary={(data) => log.push({ audio: Array.from(data as Uint8Array) })}
+        />,
+      );
+      const user = userEvent.setup();
+      await user.click(screen.getByRole('button', { name: /start recording/i }));
+      await act(async () => {
+        latest().emit(3);
+        latest().emit(4);
+      });
+      await user.click(screen.getByRole('button', { name: /stop recording/i }));
+
+      await waitFor(() => expect(puts.reduce((a, b) => a + b, 0)).toBe(7));
+      expect(describeLog(log)).toEqual(['audio:3', 'audio:4']);
+    } finally {
+      localStorage.clear();
+    }
   });
 });

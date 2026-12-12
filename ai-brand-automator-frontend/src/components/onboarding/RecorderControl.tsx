@@ -121,9 +121,11 @@ export default function RecorderControl({
    */
   const sendQueue = useRef<Promise<void>>(Promise.resolve());
   const enqueue = useCallback((send: () => void | Promise<void>) => {
-    sendQueue.current = sendQueue.current.then(send).catch(() => {
+    sendQueue.current = sendQueue.current.then(send).catch((err: unknown) => {
       // Blob backing store evicted by Chrome under memory pressure, or a
-      // socket gone away. The next send still goes.
+      // socket gone away. The next send still goes; this one is logged, so a
+      // lost `start` behind a resync loop leaves a trace.
+      console.warn('recorder_send_failed', err instanceof Error ? err.name : 'unknown');
     });
   }, []);
 
@@ -155,17 +157,6 @@ export default function RecorderControl({
   useEffect(() => {
     if (!recording || !sendBinary) return;
     forwardChunks();
-    // Release blob references already consumed by both the WS sender (above)
-    // and the uploader (which runs absorb() on the same chunkCount trigger
-    // and always keeps pace).  Nulling the blob — not splicing the array —
-    // keeps indices stable for the uploader's consumed cursor. The queue
-    // holds its own reference until the chunk is sent.
-    const chunks = chunksRef.current;
-    for (let i = 0; i < sentChunkIndex.current; i++) {
-      if (chunks[i] && chunks[i].blob) {
-        (chunks[i] as { blob: Blob | null }).blob = null!;
-      }
-    }
   }, [recording, chunkCount, sendBinary, chunksRef, forwardChunks]);
 
   const ownUploader = useChunkUploader({
@@ -187,6 +178,23 @@ export default function RecorderControl({
   });
   const uploader = injectedUploader ?? ownUploader;
 
+  // Release blob references both consumers are done with. Declared after
+  // useChunkUploader on purpose: effects run in declaration order, and when
+  // this ran in the socket effect above it nulled every chunk before the
+  // uploader's absorb() saw it, so nothing reached GCS while the socket was
+  // connected. Nulling the blob, not splicing the array, keeps indices
+  // stable for the uploader's consumed cursor; the send queue holds its own
+  // reference until the chunk is sent.
+  useEffect(() => {
+    if (!sendBinary) return;
+    const chunks = chunksRef.current;
+    for (let i = 0; i < sentChunkIndex.current; i++) {
+      if (chunks[i] && chunks[i].blob) {
+        (chunks[i] as { blob: Blob | null }).blob = null!;
+      }
+    }
+  }, [chunkCount, sendBinary, chunksRef]);
+
   const begin = useCallback(async () => {
     sentChunkIndex.current = 0;
     let rid: string | null = null;
@@ -200,7 +208,10 @@ export default function RecorderControl({
     const codec = await start();
     // Refused codec or denied microphone: nothing is recording, so the server
     // must not be told to expect audio (#751).
-    if (!codec) return;
+    if (!codec) {
+      setRecordingId(null);
+      return;
+    }
     codecRef.current = codec;
     if (sendControl && rid) {
       const frame: Record<string, unknown> = {
@@ -224,10 +235,15 @@ export default function RecorderControl({
 
   const end = useCallback(async () => {
     elapsedAtStop.current = elapsedSeconds;
-    if (sendControl) {
-      sendControl({ type: 'stop' });
-    }
     await stop();
+    // The recorder's last chunk arrives during stop(), when `recording` is
+    // already false and the socket effect no longer forwards. Send it, then
+    // `stop`, through the same queue, so `stop` can't overtake audio or a
+    // restart's `start` still waiting to go.
+    forwardChunks();
+    if (sendControl) {
+      enqueue(() => sendControl({ type: 'stop' }));
+    }
     await uploader.finalise();
     if (recordingId) {
       try {
@@ -237,7 +253,7 @@ export default function RecorderControl({
         // they do. Throwing here would leave the UI stuck mid-stop.
       }
     }
-  }, [elapsedSeconds, stop, uploader, recordingId, sendControl]);
+  }, [elapsedSeconds, stop, uploader, recordingId, sendControl, forwardChunks, enqueue]);
 
   // In an effect, not during render: the bound handler only fires from a
   // timer, so it never needs a value newer than the last commit.
