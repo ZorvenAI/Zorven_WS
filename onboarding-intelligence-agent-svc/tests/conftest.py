@@ -18,9 +18,19 @@ REQUIRED_ENV = {
     # C-01: /v1/execute refuses every caller when this is unset, which is the
     # correct production behaviour but would make every test a 503.
     "OIA_SERVICE_TOKEN": "test-service-token",
+    # See the import-time default below; listed here too because
+    # `_required_env` clears every OIA_ variable before each test (#737).
+    "OIA_LOG_CACHE": "false",
 }
 
 REDIS_URL = os.environ.get("OIA_TEST_REDIS_URL", "redis://localhost:6379/2")
+
+# Set at import, not in a fixture: `app.main` configures structlog once, when
+# it is first imported, and a logger that has cached its processor chain is
+# invisible to `structlog.testing.capture_logs` from then on. With caching on,
+# any test that asserts on `ws.logger` failed whenever a socket test had run
+# first (#737).
+os.environ.setdefault("OIA_LOG_CACHE", "false")
 
 
 def _port_is_open(host: str, port: int, timeout: float = 1.0) -> bool:

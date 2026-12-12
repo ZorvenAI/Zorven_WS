@@ -7,6 +7,7 @@ heartbeats and calls the backend to finalize them.
 from __future__ import annotations
 
 import time
+import uuid
 from unittest.mock import AsyncMock
 
 import pytest
@@ -57,76 +58,104 @@ async def _write_session_without_heartbeat(
     return key
 
 
+@pytest.fixture
+async def ids(redis_client):
+    """Unique tenant/session ids per test, and cleanup that runs even when
+    the test fails (#737).
+
+    The ids used to be fixed and the keys were deleted only after every
+    assertion passed. A failed or killed run left the watchdog's claim key
+    (``SET NX EX 120``) behind, and the next run within two minutes found
+    its session already claimed: ``assert 0 == 1`` with nothing wrong.
+    """
+    made: list[tuple[str, str]] = []
+
+    def new(label: str) -> tuple[str, str]:
+        suffix = uuid.uuid4().hex[:8]
+        pair = (f"wd-{label}-{suffix}", f"sess-{label}-{suffix}")
+        made.append(pair)
+        return pair
+
+    yield new
+    for tenant_id, session_id in made:
+        await redis_client.delete(
+            f"oia:v1:{tenant_id}:session:{session_id}",
+            f"oia:v1:{tenant_id}:watchdog:{session_id}",
+        )
+
+
+def _finalised(backend) -> list[tuple[str, str]]:
+    """Sessions the sweep finalised. The sweep covers all of DB 2, so other
+    tests' stale sessions may be among them; assert on your own."""
+    return [
+        (c.kwargs["tenant_id"], c.kwargs["session_id"])
+        for c in backend.finalize_stuck_session.await_args_list
+    ]
+
+
 async def test_stuck_session_watchdog_finalises(
-    redis_client, mock_backend, mock_events
+    redis_client, mock_backend, mock_events, ids
 ):
     """A session with a stale heartbeat is finalized and the heartbeat cleared."""
+    tenant_id, session_id = ids("stuck")
     stale_hb = time.time() - TIMEOUT_S - 60
     key = await _write_session_with_heartbeat(
-        redis_client, "tenant-1", "sess-stuck", stale_hb
+        redis_client, tenant_id, session_id, stale_hb
     )
 
     closed = await _scan_and_close(redis_client, mock_backend, mock_events, TIMEOUT_S)
 
-    assert closed == 1
-    mock_backend.finalize_stuck_session.assert_called_once_with(
-        tenant_id="tenant-1", session_id="sess-stuck"
-    )
-
+    assert closed == len(_finalised(mock_backend))
+    assert _finalised(mock_backend).count((tenant_id, session_id)) == 1
     hb = await redis_client.hget(key, "last_heartbeat")
     assert hb is None
 
-    await redis_client.delete(key)
-    await redis_client.delete("oia:v1:tenant-1:watchdog:sess-stuck")
 
-
-async def test_watchdog_ignores_fresh_sessions(redis_client, mock_backend, mock_events):
+async def test_watchdog_ignores_fresh_sessions(
+    redis_client, mock_backend, mock_events, ids
+):
     """A session with a recent heartbeat is left alone."""
+    tenant_id, session_id = ids("fresh")
     fresh_hb = time.time() - 10
     key = await _write_session_with_heartbeat(
-        redis_client, "tenant-2", "sess-fresh", fresh_hb
+        redis_client, tenant_id, session_id, fresh_hb
     )
 
-    closed = await _scan_and_close(redis_client, mock_backend, mock_events, TIMEOUT_S)
+    await _scan_and_close(redis_client, mock_backend, mock_events, TIMEOUT_S)
 
-    assert closed == 0
-    mock_backend.finalize_stuck_session.assert_not_called()
-
-    await redis_client.delete(key)
+    assert (tenant_id, session_id) not in _finalised(mock_backend)
+    assert await redis_client.hget(key, "last_heartbeat") == str(fresh_hb)
 
 
 async def test_watchdog_ignores_sessions_without_heartbeat(
-    redis_client, mock_backend, mock_events
+    redis_client, mock_backend, mock_events, ids
 ):
     """PREP/PROCESS sessions have no heartbeat and should be skipped."""
-    key = await _write_session_without_heartbeat(redis_client, "tenant-3", "sess-prep")
+    tenant_id, session_id = ids("prep")
+    key = await _write_session_without_heartbeat(redis_client, tenant_id, session_id)
 
-    closed = await _scan_and_close(redis_client, mock_backend, mock_events, TIMEOUT_S)
+    await _scan_and_close(redis_client, mock_backend, mock_events, TIMEOUT_S)
 
-    assert closed == 0
-    mock_backend.finalize_stuck_session.assert_not_called()
-
-    await redis_client.delete(key)
+    assert (tenant_id, session_id) not in _finalised(mock_backend)
+    assert await redis_client.hget(key, "mode") == "PREP"
 
 
 async def test_watchdog_retains_heartbeat_on_finalize_failure(
-    redis_client, mock_backend, mock_events
+    redis_client, mock_backend, mock_events, ids
 ):
     """When Django returns None (failure), the heartbeat stays so next sweep retries."""
     mock_backend.finalize_stuck_session = AsyncMock(return_value=None)
+    tenant_id, session_id = ids("fail")
     stale_hb = time.time() - TIMEOUT_S - 60
     key = await _write_session_with_heartbeat(
-        redis_client, "tenant-5", "sess-fail", stale_hb
+        redis_client, tenant_id, session_id, stale_hb
     )
 
     closed = await _scan_and_close(redis_client, mock_backend, mock_events, TIMEOUT_S)
 
     assert closed == 0
-    hb = await redis_client.hget(key, "last_heartbeat")
-    assert hb is not None
-
-    await redis_client.delete(key)
-    await redis_client.delete("oia:v1:tenant-5:watchdog:sess-fail")
+    assert (tenant_id, session_id) in _finalised(mock_backend)
+    assert await redis_client.hget(key, "last_heartbeat") == str(stale_hb)
 
 
 async def test_watchdog_skips_summary_keys(redis_client, mock_backend, mock_events):

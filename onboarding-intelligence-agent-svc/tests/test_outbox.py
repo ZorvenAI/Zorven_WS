@@ -15,14 +15,41 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
+import redis as redis_sync
 
 from app.cache.outbox import OutboxWriter, register_outbox_drain
-from app.cache.redis_manager import TTL_OUTBOX
+from app.cache.redis_manager import BACKEND_OUTBOX_SCAN, TTL_OUTBOX
 from app.circuit_breaker.breaker import BreakerConfig, CircuitBreaker, State
 from app.services.backend_client import BackendClient
 
+from tests.conftest import REDIS_URL, redis_available
+
 TENANT = "t-outbox-1"
 TENANT_2 = "t-outbox-2"
+
+
+@pytest.fixture(autouse=True)
+def _no_foreign_outbox_entries(request):
+    """Start every integration test here from an empty backend outbox (#737).
+
+    `drain_all` and `pending_count` scan every tenant's outbox, and other
+    suites leave entries behind: a socket test whose BackendClient can't reach
+    the Django stub buffers its writes, for 24 h. 45 of them inflated a count
+    to `assert 10 == 2`. The test Redis (OIA_TEST_REDIS_URL, db 2) is only
+    written by this suite; the running `oia` container uses compose Redis.
+    """
+    if request.node.get_closest_marker("integration") is None or not redis_available():
+        yield
+        return
+    # Synchronous: an async fixture can't resolve live_redis from inside the
+    # running loop, and this only has to finish before the test starts.
+    conn = redis_sync.from_url(REDIS_URL)
+    try:
+        for key in conn.scan_iter(match=BACKEND_OUTBOX_SCAN):
+            conn.delete(key)
+    finally:
+        conn.close()
+    yield
 
 
 def breaker(**overrides) -> CircuitBreaker:
