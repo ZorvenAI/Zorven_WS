@@ -20,6 +20,7 @@ import dataclasses
 import json
 import os
 import socket as net
+import threading
 import time
 from pathlib import Path
 from typing import AsyncIterator
@@ -32,6 +33,7 @@ from structlog.testing import capture_logs
 
 from app.cache.redis_manager import TenantKeys
 from app.circuit_breaker.breaker import BreakerRegistry, CircuitBreaker, State
+from app.providers.webm import CLUSTER_ID
 from app.providers.stt import (
     DEPENDENCY,
     MAX_FAILED_RECOVERIES,
@@ -189,6 +191,38 @@ def redis_client():
     conn.close()
 
 
+def _webm_start(**extra) -> str:
+    return json.dumps(
+        {
+            "type": "start",
+            "recording_id": "rec-738",
+            "codec": "audio/webm;codecs=opus",
+            "sample_rate": 48000,
+            **extra,
+        }
+    )
+
+
+def _receive_until(socket, wanted: str, timeout: float) -> list[str]:
+    """Frame types the client receives, up to and including `wanted`.
+
+    In a thread, because ``receive_json`` has no timeout: a frame that never
+    comes must fail the test, not hang it (#738)."""
+    seen: list[str] = []
+
+    def pump() -> None:
+        while True:
+            kind = socket.receive_json().get("type")
+            seen.append(kind)
+            if kind == wanted:
+                return
+
+    worker = threading.Thread(target=pump, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return seen
+
+
 def _wait_for(probe, timeout: float = 30.0):
     """Poll an effect rather than sleep a fixed time (see the markers suite)."""
     deadline = time.monotonic() + timeout
@@ -244,3 +278,108 @@ def test_a_session_whose_credentials_are_refused_degrades_visibly(
     assert frames, "no ERR-07: the auth branch swallowed the give-up"
     assert frames[0]["recoverable"] is True
     assert mode == "RECORD_ONLY"
+
+
+def test_a_reconnected_socket_asks_the_browser_to_restart_its_recorder(
+    client, django_stub, redis_client, unregistered_key  # noqa: F811
+):
+    """#738 review: a reconnected socket receives WebM without its init
+    segment, which went to the old socket. The adapter can't join it and
+    raises resync; #697 had removed the frame that tells the browser to
+    restart its recorder, so live transcription stopped silently for the
+    rest of the meeting. The browser must now receive `resync`."""
+    breaker = client.app.state.breakers.get(DEPENDENCY)
+    breaker.reset()
+    client.app.state.stt = _adapter(unregistered_key, breaker)
+    django_stub["body"] = {"approved": True, "questionnaire_status": "APPROVED"}
+    sid = f"stt-738-{int(time.time() * 1000) % 100000}"
+    keys = TenantKeys(TENANT)
+
+    data = FIXTURE.read_bytes()
+    mid_recorder = data[data.index(CLUSTER_ID, 1) :]  # no EBML header, no Tracks
+    per_chunk = max(1, round(len(data) / FIXTURE_S * TIMESLICE_S))
+
+    seen: list[str] = []
+    try:
+        with open_socket(client, session_id=sid) as socket:
+            socket.send_text(
+                json.dumps(
+                    {
+                        "type": "start",
+                        "recording_id": "rec-738",
+                        "codec": "audio/webm;codecs=opus",
+                        "sample_rate": 48000,
+                        "recorder_origin_s": 120.0,
+                    }
+                )
+            )
+            for i in range(0, len(mid_recorder), per_chunk):
+                socket.send_bytes(mid_recorder[i : i + per_chunk])
+                time.sleep(TIMESLICE_S)
+                if i // per_chunk == 150:  # ~3 s: past the first backoff
+                    break
+            seen = _receive_until(socket, "resync", timeout=30.0)
+    finally:
+        breaker.reset()
+        redis_client.delete(
+            keys.live_frames(sid), keys.live_markers(sid), keys.session(sid)
+        )
+
+    assert seen[-1] == "resync", seen
+
+
+def test_after_a_resync_the_next_start_is_placed_by_the_recorders_clock(
+    client, django_stub, redis_client, unregistered_key  # noqa: F811
+):
+    """#738, the same-socket case: a stream ends in resync, the browser
+    restarts its recorder and sends `start` again. Its finals must sit at the
+    new recorder's origin, not at the wall-clock time the dead stream ran,
+    which also counts the pause before the browser restarted."""
+    from app.providers.stt import FakeSTTAdapter
+
+    breaker = client.app.state.breakers.get(DEPENDENCY)
+    breaker.reset()
+    client.app.state.stt = _adapter(unregistered_key, breaker)
+    django_stub["body"] = {"approved": True, "questionnaire_status": "APPROVED"}
+    sid = f"stt-738s-{int(time.time() * 1000) % 100000}"
+    keys = TenantKeys(TENANT)
+    event = {
+        "text": "after the restart",
+        "is_final": True,
+        "t_start": 0.25,
+        "t_end": 0.5,
+    }
+
+    data = FIXTURE.read_bytes()
+    mid_recorder = data[data.index(CLUSTER_ID, 1) :]
+    per_chunk = max(1, round(len(data) / FIXTURE_S * TIMESLICE_S))
+
+    def finals():
+        frames = map(
+            json.loads, redis_client.lrange(keys.live_frames(sid), 0, -1) or []
+        )
+        return [f for f in frames if f.get("type") == "transcript.final"]
+
+    try:
+        with open_socket(client, session_id=sid) as socket:
+            socket.send_text(_webm_start(recorder_origin_s=0.0))
+            for i in range(0, per_chunk * 150, per_chunk):
+                socket.send_bytes(mid_recorder[i : i + per_chunk])
+                time.sleep(TIMESLICE_S)
+            assert _receive_until(socket, "resync", timeout=30.0)[-1:] == ["resync"]
+
+            time.sleep(2.0)  # wall-clock that is not audio
+            client.app.state.stt = FakeSTTAdapter(events=[event])
+            socket.send_text(_webm_start(recorder_origin_s=42.0))
+            got = _wait_for(finals, timeout=20.0)
+    finally:
+        breaker.reset()
+        redis_client.delete(
+            keys.live_frames(sid),
+            keys.live_markers(sid),
+            keys.session(sid),
+            keys.transcript(sid),
+        )
+
+    assert got, "no final after the restart"
+    assert got[0]["t_start"] == pytest.approx(event["t_start"] + 42.0)

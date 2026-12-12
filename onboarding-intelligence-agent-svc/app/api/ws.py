@@ -58,6 +58,7 @@ from app.api.schemas import (
     MediaAnalyzed,
     NotableFact,
     RecoveryFrame,
+    Resync,
     ResumeFrame,
     StartFrame,
     StreamDescriptor,
@@ -389,7 +390,18 @@ async def _stt_loop(
                 record_stt_partial_latency((_time.perf_counter() - _partial_t0) * 1000)
     except STTUnavailable as exc:
         if getattr(exc, "resync", False):
-            logger.warning("stt_rollover_fallback", reason=exc.reason)
+            # The adapter can't go on with this recorder's audio: a WebM stream
+            # with no init segment (a reconnected socket) or a LINEAR16 stream
+            # at its limit. Ask the browser to restart its MediaRecorder; its
+            # next `start` carries the new recorder's origin (#738). #697
+            # dropped this send, and live transcription then stopped silently
+            # for the rest of the meeting after any reconnect.
+            logger.info("stt_resync_requested", reason=exc.reason)
+            try:
+                frame = Resync(from_seq=0, reason="restart recorder")
+                await websocket.send_json(frame.model_dump(mode="json"))
+            except Exception:  # noqa: BLE001 - the socket may be closing
+                logger.info("stt_resync_not_sent")
             return
         cause = exc.__cause__
         cause_str = f"{type(cause).__name__}: {cause}" if cause else ""
@@ -532,6 +544,10 @@ async def _stt_recovery_task(
                     codec=codec,
                     sample_rate=sample_rate,
                     stt_state=stt_state,
+                    # The current recorder's origin, so a recovered stream
+                    # isn't placed at t=0. Still short by the media time at
+                    # which the adapter joins mid-recorder: #746.
+                    resync_offset_s=stt_state.get("stt_offset_s", 0.0),
                 )
             )
             stt_state["audio_q"] = audio_q
@@ -1588,9 +1604,23 @@ async def _handle_control(
     if frame_type == ClientFrameType.START.value:
         try:
             start = StartFrame(**frame)
-        except ValidationError:
-            logger.info("live_start_malformed")
-            return
+        except ValidationError as invalid:
+            bad_origin = any(
+                err.get("loc") == ("recorder_origin_s",) for err in invalid.errors()
+            )
+            if not bad_origin:
+                logger.info("live_start_malformed")
+                return
+            # A broken audio clock must not stop transcription for the whole
+            # meeting with nothing on screen: drop the origin and fall back to
+            # the wall-clock offset (#738). Anything else wrong still rejects.
+            logger.warning("live_start_origin_rejected")
+            frame = {k: v for k, v in frame.items() if k != "recorder_origin_s"}
+            try:
+                start = StartFrame(**frame)
+            except ValidationError:
+                logger.info("live_start_malformed")
+                return
 
         # Guard: if STT streams are already running, reject the duplicate
         # start — unless they are all dead (post-resync). In that case tear
@@ -1624,11 +1654,7 @@ async def _handle_control(
                 stt_state["stt_offset_s"] = stt_state.get("stt_offset_s", 0.0) + (
                     _time.monotonic() - prev_started
                 )
-            logger.info(
-                "stt_resync_cleanup",
-                had_stream_queues=bool(existing_sq),
-                offset_s=round(stt_state.get("stt_offset_s", 0.0), 1),
-            )
+            logger.info("stt_resync_cleanup", had_stream_queues=bool(existing_sq))
             stt_state["stream_queues"] = None
             stt_state["stream_tasks"] = None
             stt_state["stream_map"] = None
@@ -1651,6 +1677,15 @@ async def _handle_control(
             stt_state["stt_offset_s"] = resync_offset
         else:
             resync_offset = stt_state.get("stt_offset_s", 0.0)
+        logger.info(
+            "stt_offset_applied",
+            offset_s=round(resync_offset, 3),
+            source=(
+                "recorder_origin"
+                if start.recorder_origin_s is not None
+                else "wall_clock"
+            ),
+        )
 
         if start.operator_speaker is not None:
             await session.set_operator_speaker(start.operator_speaker)
@@ -1769,6 +1804,10 @@ async def _handle_control(
 
     if frame_type == ClientFrameType.STOP.value:
         await _cancel_recovery(stt_state)
+        # The recording is over: its timeline must not carry into the next one
+        # on this socket, which a legacy `start` would otherwise inherit (#738).
+        stt_state["stt_offset_s"] = 0.0
+        stt_state["stt_started_at"] = 0.0
 
         stop_queues: dict[int, asyncio.Queue[bytes | None]] | None = stt_state.get(
             "stream_queues"
