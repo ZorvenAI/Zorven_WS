@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import json
+import math
 import re
 import uuid
 
@@ -50,6 +51,7 @@ from tenants.models import Tenant
 
 from apps.onboarding import errors
 from apps.onboarding.commands import publish_consent_revoked
+from apps.onboarding.clean_transcript import find_source_turn, split_turns
 from apps.onboarding.transcript_assembler import (
     assemble_header,
     build_speaker_map,
@@ -921,6 +923,7 @@ class MeetingRecordingViewSet(
         "list": [IsAuthenticated, IsTenantViewer],
         "retrieve": [IsAuthenticated, IsTenantViewer],
         "transcript": [IsAuthenticated, IsTenantViewer],
+        "clean_transcript": [IsAuthenticated, IsTenantViewer],
         "stop": [IsAuthenticated, IsTenantEditor],
         "destroy": [IsAuthenticated, IsTenantAdmin],
     }
@@ -1035,6 +1038,58 @@ class MeetingRecordingViewSet(
                 "duration_s": recording.duration_s,
                 "header": header,
                 "segments": enriched,
+            }
+        )
+
+    @action(detail=True, methods=["get"], url_path="clean-transcript")
+    def clean_transcript(self, request, pk=None):
+        """``GET /recordings/{id}/clean-transcript/`` — T2 for the review screen.
+
+        What "View source" shows. The reviewer reads the cleaned transcript;
+        the raw one (T1) is kept as the legal record and is not returned here,
+        not even as a fallback when no cleaned transcript exists yet.
+
+        ``?t_start=&t_end=`` is a reviewed field's ``source_span``. The span is
+        a time range on T1 and T2 has no times, so the turn it became is found
+        by text (``find_source_turn``) and marked ``is_source``.
+        """
+        recording = self.get_object()
+
+        span = None
+        raw_start = request.query_params.get("t_start")
+        raw_end = request.query_params.get("t_end")
+        if raw_start is not None or raw_end is not None:
+            try:
+                span = (float(raw_start), float(raw_end))
+            except (TypeError, ValueError):
+                span = None
+            if (
+                span is None
+                or not all(math.isfinite(t) for t in span)
+                or span[0] < 0
+                or span[1] < span[0]
+            ):
+                raise ValidationError(
+                    {"detail": "t_start and t_end must be given together, as seconds"}
+                )
+
+        attendee_names = MeetingAttendee.objects.filter(
+            session=recording.session
+        ).values_list("name", flat=True)
+        turns = split_turns(recording.transcript_clean, attendee_names)
+        source_index = None
+        if span is not None:
+            source_index = find_source_turn(turns, recording.transcript, *span)
+
+        return Response(
+            {
+                "recording_id": str(recording.pk),
+                "available": bool(turns),
+                "turns": [
+                    {**turn, "is_source": index == source_index}
+                    for index, turn in enumerate(turns)
+                ],
+                "source_index": source_index,
             }
         )
 

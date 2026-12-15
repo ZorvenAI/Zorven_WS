@@ -112,22 +112,38 @@ test('an AI-generated value is formatted, not raw markdown', async ({ page }) =>
   }
 });
 
-test('view source centres and marks the line the mission came from', async ({ page }) => {
+test('view source shows the cleaned transcript and marks the turn the mission came from', async ({ page }) => {
   await openReview(page);
+
+  // The raw transcript repeats each sentence once per mic; it is the legal
+  // record and must not be what "View source" fetches.
+  const transcriptCalls: string[] = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (/\/recordings\/[^/]+\/(clean-)?transcript\/$/.test(path)) {
+      transcriptCalls.push(path);
+    }
+  });
 
   await card(page, 'Mission Statement')
     .getByRole('button', { name: 'View source for Mission Statement' })
     .click();
 
   const drawer = page.getByRole('dialog', { name: 'Source evidence' });
-  await expect(drawer.getByText(/Highlighted: where this was said/)).toBeVisible();
+  await expect(
+    drawer.getByText(/Highlighted: where this was said .* in the cleaned transcript/),
+  ).toBeVisible();
 
+  // One cleaned turn is the source, not one line per microphone.
   const marked = drawer.locator('[data-source="true"]');
-  await expect(marked.first()).toBeVisible();
-  await expect(marked.first().getByText('Source')).toBeVisible();
+  await expect(marked).toHaveCount(1);
+  await expect(marked.getByText('Source')).toBeVisible();
 
-  // Centred: the marked line sits within the middle half of the transcript pane.
-  const pane = drawer.getByRole('list', { name: 'Transcript' });
+  expect(transcriptCalls.length).toBeGreaterThan(0);
+  expect(transcriptCalls.every((path) => path.endsWith('/clean-transcript/'))).toBe(true);
+
+  // Centred: the marked turn sits within the middle half of the scrolling pane.
+  const pane = drawer.getByTestId('source-pane');
   const paneBox = await pane.boundingBox();
   const lineBox = await marked.first().boundingBox();
   expect(paneBox && lineBox).toBeTruthy();
