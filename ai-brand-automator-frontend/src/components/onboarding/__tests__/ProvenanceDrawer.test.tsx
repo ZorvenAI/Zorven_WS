@@ -157,6 +157,49 @@ it('reports a failed load', async () => {
   expect(await screen.findByText('Failed to load transcript.')).toBeInTheDocument();
 });
 
+it.each([
+  ['reversed', { recording_id: '85', t_start: 95, t_end: 90 }],
+  ['negative', { recording_id: '85', t_start: -1, t_end: 4 }],
+  ['missing times', { recording_id: '85' }],
+])('still shows the transcript, unmarked, for a %s span', async (_name, span) => {
+  serve({
+    ...CLEAN,
+    turns: CLEAN.turns.map((t) => ({ ...t, is_source: false })),
+    source_index: null,
+  });
+
+  render(
+    <ProvenanceDrawer
+      row={{ ...ROW, source_span: span } as unknown as FieldProvenanceRow}
+      onClose={() => {}}
+    />,
+  );
+
+  expect(await screen.findByText('Welcome everyone.')).toBeInTheDocument();
+  expect(requested).toHaveLength(1);
+  expect(requested[0]).toMatch(/\/recordings\/85\/clean-transcript\/$/);
+  expect(
+    screen.getByText(/The passage this came from could not be pinpointed/),
+  ).toBeInTheDocument();
+});
+
+it('does not load forever when the span names no recording', () => {
+  serve(CLEAN);
+
+  render(
+    <ProvenanceDrawer
+      row={{ ...ROW, source_span: { media_id: 'm-1' } } as unknown as FieldProvenanceRow}
+      onClose={() => {}}
+    />,
+  );
+
+  expect(
+    screen.getByText(/does not point at a recording, so there is no transcript to show/),
+  ).toBeInTheDocument();
+  expect(screen.queryByText('Loading transcript...')).not.toBeInTheDocument();
+  expect(requested).toEqual([]);
+});
+
 it('makes no request for a field with no transcript source', () => {
   serve(CLEAN);
 

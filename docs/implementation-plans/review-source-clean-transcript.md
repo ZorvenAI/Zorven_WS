@@ -222,3 +222,18 @@ change. Locally, restart the four Django containers after merge.
   highlighted turn through the shipped code.
 - §6.4 ran locally: `E2E_LIVE_STACK=1 npx playwright test e2e/review-display.spec.ts`,
   3 passed.
+
+### Review fixes (2026-12-14, same PR)
+
+- The action is gated on a tenant role like `transcript` (commit security review).
+- A speaker prefix is accepted only when it names an attendee, is "Speaker N",
+  or opens two or more lines; a colon in prose is no longer read as a speaker.
+  A device-name label containing a colon ("… (8087:1024)") is one label.
+  Segment-form T2 takes the speaker from the segment's fields.
+- A long turn is scored on its best 40-word stretch, so length alone cannot
+  win the match.
+- The drawer sends the span only when it is usable; an unusable or timeless
+  span shows the transcript unmarked, and a span with no recording says so
+  rather than loading forever.
+- Session 6 after these: 82 of 82 turns have a speaker label, 24 of 24
+  findings highlighted.

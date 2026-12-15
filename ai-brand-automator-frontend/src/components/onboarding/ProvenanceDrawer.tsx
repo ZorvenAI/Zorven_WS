@@ -42,17 +42,32 @@ export default function ProvenanceDrawer({
   const tStart = row?.source_span?.t_start ?? null;
   const tEnd = row?.source_span?.t_end ?? null;
 
+  // The times only say which turn to highlight. A stored span can lack them,
+  // or hold a range the server would refuse (written by a model, never
+  // validated); the transcript is still worth showing, just unmarked.
+  const spanUsable =
+    typeof tStart === 'number' &&
+    typeof tEnd === 'number' &&
+    Number.isFinite(tStart) &&
+    Number.isFinite(tEnd) &&
+    tStart >= 0 &&
+    tEnd >= tStart;
   const requestKey =
-    recordingId === null || tStart === null || tEnd === null
+    recordingId === null || recordingId === undefined
       ? null
-      : `${recordingId}:${tStart}:${tEnd}`;
+      : spanUsable
+        ? `${recordingId}:${tStart}:${tEnd}`
+        : `${recordingId}`;
 
   useEffect(() => {
-    if (requestKey === null || recordingId === null || tStart === null || tEnd === null) {
+    if (requestKey === null || recordingId === null || recordingId === undefined) {
       return;
     }
     let cancelled = false;
-    getCleanTranscript(recordingId, { t_start: tStart, t_end: tEnd })
+    getCleanTranscript(
+      recordingId,
+      spanUsable ? { t_start: tStart as number, t_end: tEnd as number } : null,
+    )
       .then((resp) => {
         if (!cancelled) setLoaded({ key: requestKey, transcript: resp });
       })
@@ -62,7 +77,7 @@ export default function ProvenanceDrawer({
     return () => {
       cancelled = true;
     };
-  }, [requestKey, recordingId, tStart, tEnd]);
+  }, [requestKey, recordingId, spanUsable, tStart, tEnd]);
 
   const current = loaded !== null && loaded.key === requestKey ? loaded : null;
   const transcript = current?.transcript ?? null;
@@ -87,10 +102,12 @@ export default function ProvenanceDrawer({
   const span = row.source_span;
   const isTranscriptSource = span !== null;
   const isMediaSource = !isTranscriptSource && row.source_media !== null;
-  const loading = isTranscriptSource && !transcript && !error;
-  const range = span
-    ? `${formatTime(span.t_start)}–${formatTime(span.t_end)}`
-    : '';
+  const hasRecording = requestKey !== null;
+  const loading = hasRecording && !transcript && !error;
+  const range =
+    span && spanUsable
+      ? `${formatTime(span.t_start)}–${formatTime(span.t_end)}`
+      : '';
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-label="Source evidence">
@@ -115,7 +132,13 @@ export default function ProvenanceDrawer({
         </div>
 
         <div className="flex-1 overflow-y-auto p-4" data-testid="source-pane">
-          {isTranscriptSource && (
+          {isTranscriptSource && !hasRecording && (
+            <p className="text-sm text-brand-silver">
+              This finding does not point at a recording, so there is no
+              transcript to show.
+            </p>
+          )}
+          {isTranscriptSource && hasRecording && (
             <>
               {loading && (
                 <p className="text-sm text-brand-silver">
@@ -143,8 +166,10 @@ export default function ProvenanceDrawer({
                     </p>
                   ) : (
                     <p className="mb-2 text-xs text-brand-silver">
-                      Cleaned transcript. This was said at {range}, but the
-                      exact passage could not be pinpointed.
+                      Cleaned transcript.{' '}
+                      {range
+                        ? `This was said at ${range}, but the exact passage could not be pinpointed.`
+                        : 'The passage this came from could not be pinpointed.'}
                     </p>
                   )}
                   <ol aria-label="Transcript" className="space-y-1">

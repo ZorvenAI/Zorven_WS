@@ -57,7 +57,7 @@ CLEAN = (
 
 
 def test_a_string_becomes_one_turn_per_statement():
-    turns = split_turns(CLEAN)
+    turns = split_turns(CLEAN, ["Asha Kalyani", "Ravi Menon"])
 
     assert turns == [
         {
@@ -76,14 +76,53 @@ def test_a_string_becomes_one_turn_per_statement():
 
 
 def test_only_the_first_colon_ends_the_speaker():
-    turns = split_turns("Ravi: The split is this: half online, half retail.")
+    turns = split_turns("Ravi: The split is this: half online, half retail.", ["Ravi"])
 
     assert turns == [
         {"speaker": "Ravi", "text": "The split is this: half online, half retail."}
     ]
 
 
-def test_a_line_with_no_speaker_keeps_all_its_text():
+def test_a_colon_in_prose_is_not_a_speaker():
+    """Review finding: the opening words were shown as a speaker name."""
+    line = "Our mission is simple: make brand building accessible"
+
+    assert split_turns(line, ["Ravi Menon"]) == [{"speaker": "", "text": line}]
+
+
+def test_a_prefix_that_opens_two_lines_is_a_speaker_without_a_roster():
+    turns = split_turns("Dana: Hello there.\nSam: Hi.\nDana: Shall we start?")
+
+    assert [t["speaker"] for t in turns] == ["Dana", "", "Dana"]
+    assert turns[1] == {"speaker": "", "text": "Sam: Hi."}
+
+
+def test_an_attendee_is_a_speaker_even_when_they_speak_once():
+    turns = split_turns("Ravi Menon (Mic 2): Only line.", ["ravi menon"])
+
+    assert turns == [{"speaker": "Ravi Menon (Mic 2)", "text": "Only line."}]
+
+
+def test_speaker_n_is_a_speaker():
+    assert split_turns("Speaker 2: Hello.") == [
+        {"speaker": "Speaker 2", "text": "Hello."}
+    ]
+
+
+def test_a_device_name_with_a_colon_in_it_is_one_label():
+    """A mic labelled by its USB id, as stored for a real recording."""
+    turns = split_turns(
+        "USB2.0 Device (8087:1024): First thing.\n"
+        "USB2.0 Device (8087:1024): Second thing."
+    )
+
+    assert turns == [
+        {"speaker": "USB2.0 Device (8087:1024)", "text": "First thing."},
+        {"speaker": "USB2.0 Device (8087:1024)", "text": "Second thing."},
+    ]
+
+
+def test_a_line_with_no_colon_keeps_all_its_text():
     assert split_turns("Nobody was named here") == [
         {"speaker": "", "text": "Nobody was named here"}
     ]
@@ -92,21 +131,27 @@ def test_a_line_with_no_speaker_keeps_all_its_text():
 def test_a_long_prefix_is_text_not_a_speaker():
     line = ("word " * 30).strip() + ": tail"
 
-    assert split_turns(line) == [{"speaker": "", "text": line}]
+    assert split_turns(line + "\n" + line) == [{"speaker": "", "text": line}] * 2
 
 
-def test_segments_are_accepted_as_well_as_a_string():
+def test_segments_carry_their_own_speaker_and_their_text_is_not_parsed():
     turns = split_turns(
         [
             {"text": "Our budget is fifty thousand.", "speaker_name": "Ravi Menon"},
             {"text": "   "},
-            {"text": "No name on this one."},
-        ]
+            {"text": "Our mission is simple: make it accessible."},
+            {"text": "Our mission is simple: said twice.", "speaker": 1},
+            "Ravi Menon: a bare string line.",
+            7,
+        ],
+        ["Ravi Menon"],
     )
 
     assert turns == [
         {"speaker": "Ravi Menon", "text": "Our budget is fifty thousand."},
-        {"speaker": "", "text": "No name on this one."},
+        {"speaker": "", "text": "Our mission is simple: make it accessible."},
+        {"speaker": "Speaker 1", "text": "Our mission is simple: said twice."},
+        {"speaker": "Ravi Menon", "text": "a bare string line."},
     ]
 
 
@@ -133,6 +178,48 @@ def test_two_equally_good_turns_mark_neither():
     )
 
     assert find_source_turn(turns, RAW, 10.0, 16.0) is None
+
+
+def test_a_long_recap_that_scatters_the_words_does_not_beat_the_real_turn():
+    """Review finding: a turn's length must not win it the match."""
+    raw = [
+        {
+            "text": "our mission makes brands accessible small businesses",
+            "t_start": 5.0,
+            "t_end": 9.0,
+        }
+    ]
+    filler = " ".join(["and then we talked about other things for a while"] * 6)
+    recap = f"mission {filler} brands {filler} accessible {filler} small {filler} end"
+    turns = [
+        {"speaker": "", "text": "We make brands accessible for small businesses."},
+        {"speaker": "", "text": recap},
+    ]
+
+    assert find_source_turn(turns, raw, 5.0, 9.0) == 0
+
+
+def test_a_span_quoted_from_inside_a_long_turn_is_still_found():
+    raw = [
+        {
+            "text": "budget around fifty thousand dollars quarter",
+            "t_start": 5.0,
+            "t_end": 9.0,
+        }
+    ]
+    padding = " ".join(["we covered several unrelated topics before this point"] * 12)
+    turns = [
+        {"speaker": "", "text": "Something else entirely was discussed here."},
+        {
+            "speaker": "",
+            "text": (
+                f"{padding} our budget is around fifty thousand dollars "
+                f"per quarter {padding}"
+            ),
+        },
+    ]
+
+    assert find_source_turn(turns, raw, 5.0, 9.0) == 1
 
 
 def test_a_weak_match_marks_nothing():
@@ -167,10 +254,10 @@ SENTENCE = st.lists(WORD, min_size=1, max_size=12).map(" ".join)
 @settings(max_examples=200, deadline=None)
 @given(lines=st.lists(SENTENCE, max_size=12), speaker=st.booleans())
 def test_splitting_keeps_every_word(lines, speaker):
-    """No statement of the cleaned transcript is dropped or merged."""
+    """No statement of the cleaned transcript is dropped, merged or cut."""
     text = "\n\n".join(f"Ravi (Mic 2): {ln}" if speaker else ln for ln in lines)
 
-    turns = split_turns(text)
+    turns = split_turns(text, ["Ravi"])
 
     assert [t["text"] for t in turns] == lines
     assert {t["speaker"] for t in turns} <= {"Ravi (Mic 2)" if speaker else ""}

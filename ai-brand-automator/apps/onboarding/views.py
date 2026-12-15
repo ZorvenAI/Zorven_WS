@@ -1073,7 +1073,10 @@ class MeetingRecordingViewSet(
                     {"detail": "t_start and t_end must be given together, as seconds"}
                 )
 
-        turns = split_turns(recording.transcript_clean)
+        attendee_names = MeetingAttendee.objects.filter(
+            session=recording.session
+        ).values_list("name", flat=True)
+        turns = split_turns(recording.transcript_clean, attendee_names)
         source_index = None
         if span is not None:
             source_index = find_source_turn(turns, recording.transcript, *span)
