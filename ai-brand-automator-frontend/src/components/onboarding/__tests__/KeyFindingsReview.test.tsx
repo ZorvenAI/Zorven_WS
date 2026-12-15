@@ -38,6 +38,7 @@ jest.mock('@/lib/onboarding-sessions', () => ({
   listSessionRecordings: jest.fn(),
   getRecordingDetail: jest.fn(),
   getRecordingTranscript: jest.fn(),
+  getCleanTranscript: jest.fn(),
   confirmProvenance: jest.fn(),
   editProvenance: jest.fn(),
   submitReview: jest.fn(),
@@ -147,6 +148,12 @@ function setupMocks(
     segments: [
       { text: 'Hello', speaker: 0, t_start: 0, t_end: 2, redaction_applied: false },
     ],
+  });
+  mockApi.getCleanTranscript.mockResolvedValue({
+    recording_id: 'rec-1',
+    available: true,
+    turns: [{ speaker: 'Asha', text: 'Hello', is_source: true }],
+    source_index: 0,
   });
   mockApi.confirmProvenance.mockResolvedValue(makeRow({ status: 'CONFIRMED' }));
   mockApi.editProvenance.mockResolvedValue(makeRow({ status: 'EDITED' }));

@@ -719,6 +719,51 @@ export async function getRecordingTranscript(
   return (await response.json()) as TranscriptResponse;
 }
 
+/** One statement of the cleaned transcript (T2). */
+export interface CleanTranscriptTurn {
+  /** Empty when the line names no speaker. */
+  speaker: string;
+  text: string;
+  /** The turn a reviewed field was taken from. */
+  is_source: boolean;
+}
+
+/** Response from GET /recordings/{id}/clean-transcript/. */
+export interface CleanTranscriptResponse {
+  recording_id: string;
+  /** False until the recording has been cleaned; `turns` is then empty. */
+  available: boolean;
+  turns: CleanTranscriptTurn[];
+  /** Null when no span was sent, or no turn matched it clearly. */
+  source_index: number | null;
+}
+
+/**
+ * The cleaned transcript, with the turn a reviewed field came from marked.
+ *
+ * This is what "View source" shows. The raw transcript repeats each sentence
+ * once per microphone and is kept as the legal record only; the server uses
+ * it to find the turn and never returns it here.
+ */
+export async function getCleanTranscript(
+  recordingId: string,
+  span?: { t_start: number; t_end: number } | null,
+): Promise<CleanTranscriptResponse> {
+  const query = span
+    ? `?${new URLSearchParams({
+        t_start: String(span.t_start),
+        t_end: String(span.t_end),
+      })}`
+    : '';
+  const response = await apiClient.get(
+    `${BASE}/recordings/${recordingId}/clean-transcript/${query}`,
+  );
+  if (!response.ok) {
+    throw new Error(`API ${response.status}: ${await response.text()}`);
+  }
+  return (await response.json()) as CleanTranscriptResponse;
+}
+
 // ── Provenance (K-01) ───────────────────────────────────────────────
 
 export interface ProvenanceSourceSpan {

@@ -1,14 +1,13 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 
-import TranscriptView from '@/components/onboarding/TranscriptView';
 import {
   formatTime,
-  getRecordingTranscript,
+  getCleanTranscript,
+  type CleanTranscriptResponse,
   type FieldProvenanceRow,
-  type TranscriptSegment,
 } from '@/lib/onboarding-sessions';
 
 interface ProvenanceDrawerProps {
@@ -16,46 +15,63 @@ interface ProvenanceDrawerProps {
   onClose: () => void;
 }
 
+/**
+ * "View source" for a reviewed field.
+ *
+ * Shows the recording's cleaned transcript, not the raw one. Raw speech-to-text
+ * repeats each sentence once per microphone and keeps every filler; it is the
+ * legal record and stays stored, but it is not what a reviewer reads.
+ *
+ * The cleaned transcript has no timestamps, so the server finds the turn the
+ * field came from by its words and marks it. When it cannot tell which turn
+ * that is, nothing is marked and the panel says so.
+ */
 export default function ProvenanceDrawer({
   row,
   onClose,
 }: ProvenanceDrawerProps) {
-  const [segments, setSegments] = useState<TranscriptSegment[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // What was loaded, and for which request. Keeping the request beside the
+  // result lets a stale answer be ignored without resetting state in an effect.
+  const [loaded, setLoaded] = useState<{
+    key: string;
+    transcript: CleanTranscriptResponse | null;
+  } | null>(null);
+  const sourceRef = useRef<HTMLLIElement | null>(null);
 
   const recordingId = row?.source_span?.recording_id ?? null;
-  const initialTime = row?.source_span?.t_start ?? 0;
+  const tStart = row?.source_span?.t_start ?? null;
+  const tEnd = row?.source_span?.t_end ?? null;
+
+  const requestKey =
+    recordingId === null || tStart === null || tEnd === null
+      ? null
+      : `${recordingId}:${tStart}:${tEnd}`;
 
   useEffect(() => {
-    if (!recordingId) return;
+    if (requestKey === null || recordingId === null || tStart === null || tEnd === null) {
+      return;
+    }
     let cancelled = false;
-    const fetchTranscript = async () => {
-      try {
-        const resp = await getRecordingTranscript(recordingId);
-        if (!cancelled) {
-          setSegments(resp.segments);
-          setError(null);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setError(String(err));
-          setSegments([]);
-        }
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-    setLoading(true);
-    void fetchTranscript();
+    getCleanTranscript(recordingId, { t_start: tStart, t_end: tEnd })
+      .then((resp) => {
+        if (!cancelled) setLoaded({ key: requestKey, transcript: resp });
+      })
+      .catch(() => {
+        if (!cancelled) setLoaded({ key: requestKey, transcript: null });
+      });
     return () => {
       cancelled = true;
     };
-  }, [recordingId]);
+  }, [requestKey, recordingId, tStart, tEnd]);
 
-  const handleSeek = useCallback(() => {
-    // no-op: audio playback is out of scope for K-01
-  }, []);
+  const current = loaded !== null && loaded.key === requestKey ? loaded : null;
+  const transcript = current?.transcript ?? null;
+  const error = current !== null && current.transcript === null;
+
+  useEffect(() => {
+    if (!transcript || transcript.source_index === null) return;
+    sourceRef.current?.scrollIntoView({ behavior: 'auto', block: 'center' });
+  }, [transcript]);
 
   useEffect(() => {
     if (!row) return;
@@ -68,9 +84,13 @@ export default function ProvenanceDrawer({
 
   if (!row) return null;
 
-  const isTranscriptSource = row.source_span !== null;
-  const isMediaSource =
-    !isTranscriptSource && row.source_media !== null;
+  const span = row.source_span;
+  const isTranscriptSource = span !== null;
+  const isMediaSource = !isTranscriptSource && row.source_media !== null;
+  const loading = isTranscriptSource && !transcript && !error;
+  const range = span
+    ? `${formatTime(span.t_start)}–${formatTime(span.t_end)}`
+    : '';
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-label="Source evidence">
@@ -94,7 +114,7 @@ export default function ProvenanceDrawer({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-4">
+        <div className="flex-1 overflow-y-auto p-4" data-testid="source-pane">
           {isTranscriptSource && (
             <>
               {loading && (
@@ -107,29 +127,55 @@ export default function ProvenanceDrawer({
                   Failed to load transcript.
                 </p>
               )}
-              {!loading && !error && segments.length > 0 && (
+              {transcript && !transcript.available && (
+                <p className="text-sm text-brand-silver">
+                  The cleaned transcript for this recording is not ready yet.
+                  Run Process on the session, then open the source again.
+                </p>
+              )}
+              {transcript && transcript.available && (
                 <>
-                  {row.source_span && (
+                  {transcript.source_index !== null ? (
                     <p className="mb-2 text-xs text-brand-silver">
                       <span className="mr-1.5 inline-block h-2 w-2 rounded-sm bg-amber-400" aria-hidden />
-                      Highlighted: where this was said (
-                      {formatTime(row.source_span.t_start)}–
-                      {formatTime(row.source_span.t_end)})
+                      Highlighted: where this was said ({range}), in the
+                      cleaned transcript
+                    </p>
+                  ) : (
+                    <p className="mb-2 text-xs text-brand-silver">
+                      Cleaned transcript. This was said at {range}, but the
+                      exact passage could not be pinpointed.
                     </p>
                   )}
-                  <TranscriptView
-                    segments={segments}
-                    currentTime={initialTime}
-                    onSeek={handleSeek}
-                    initialTime={initialTime}
-                    sourceSpan={row.source_span}
-                  />
+                  <ol aria-label="Transcript" className="space-y-1">
+                    {transcript.turns.map((turn, i) => (
+                      <li
+                        key={i}
+                        ref={turn.is_source ? sourceRef : undefined}
+                        data-testid="transcript-turn"
+                        data-source={turn.is_source ? 'true' : undefined}
+                        aria-current={turn.is_source ? 'true' : undefined}
+                        className={`border-l-2 px-2 py-1.5 text-sm ${
+                          turn.is_source
+                            ? 'rounded border-amber-400 bg-amber-400/10 ring-1 ring-amber-400/70'
+                            : 'border-transparent'
+                        }`}
+                      >
+                        {turn.is_source && (
+                          <span className="mb-0.5 block text-[10px] font-semibold uppercase tracking-wide text-amber-300">
+                            Source
+                          </span>
+                        )}
+                        {turn.speaker && (
+                          <span className="mr-1.5 text-xs font-medium text-brand-electric">
+                            {turn.speaker}
+                          </span>
+                        )}
+                        <span className="text-white/90">{turn.text}</span>
+                      </li>
+                    ))}
+                  </ol>
                 </>
-              )}
-              {!loading && !error && segments.length === 0 && (
-                <p className="text-sm text-brand-silver">
-                  No transcript segments found.
-                </p>
               )}
             </>
           )}
