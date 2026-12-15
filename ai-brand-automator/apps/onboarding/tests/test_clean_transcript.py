@@ -14,7 +14,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from rest_framework.test import APIClient
 
-from apps.onboarding.clean_transcript import find_source_turn, split_turns
+from apps.onboarding.clean_transcript import _score, find_source_turn, split_turns
 from apps.onboarding.models import SessionStatus
 from apps.onboarding.tests.factories import (
     make_company,
@@ -222,6 +222,32 @@ def test_a_span_quoted_from_inside_a_long_turn_is_still_found():
     assert find_source_turn(turns, raw, 5.0, 9.0) == 1
 
 
+def test_a_wide_span_against_a_long_turn_is_scored_quickly():
+    """Security review: scoring re-read a whole window at every word.
+
+    2,000 distinctive words in the span made an 8,000-word window, re-read at
+    each of a 100,000-word turn's positions: many seconds per request.
+    """
+    import time
+
+    span_words = [f"word{n:04d}" for n in range(2000)]
+    raw = [{"text": " ".join(span_words), "t_start": 0.0, "t_end": 3600.0}]
+    long_turn = " ".join(["filler"] * 50000 + span_words + ["filler"] * 50000)
+    turns = [
+        {"speaker": "", "text": "Something unrelated."},
+        {"speaker": "", "text": long_turn},
+    ]
+
+    started = time.perf_counter()
+    index = find_source_turn(turns, raw, 0.0, 3600.0)
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 1.0, f"scoring took {elapsed:.2f}s"
+    # A span this wide is not one passage: at most 400 of its 2,000 words fit
+    # the capped stretch, so no single turn is marked.
+    assert index is None
+
+
 def test_a_weak_match_marks_nothing():
     turns = split_turns("A: Completely unrelated sentence about office plants.")
 
@@ -286,6 +312,26 @@ def test_the_source_is_none_or_a_real_turn(turns, raw, t_start, length):
     index = find_source_turn(cleaned, raw, t_start, t_start + length)
 
     assert index is None or 0 <= index < len(cleaned)
+
+
+@pytest.mark.property
+@settings(max_examples=300, deadline=None)
+@given(
+    wanted=st.sets(st.sampled_from("abcdefgh"), min_size=1, max_size=8),
+    tokens=st.lists(st.sampled_from("abcdefghxyz"), max_size=160),
+)
+def test_the_sliding_score_equals_the_plain_definition(wanted, tokens):
+    """The linear scan gives what checking every window one by one gives."""
+    window = max(40, 4 * len(wanted))
+    if len(tokens) <= window:
+        expected = len(wanted & set(tokens))
+    else:
+        expected = max(
+            len(wanted & set(tokens[i : i + window]))
+            for i in range(len(tokens) - window + 1)
+        )
+
+    assert _score(wanted, " ".join(tokens)) == expected / len(wanted)
 
 
 @pytest.mark.property

@@ -32,6 +32,9 @@ MAX_SPEAKER_CHARS = 80
 # the span's distinctive words, if that is more), not on the whole turn. See
 # ``_score``.
 MIN_WINDOW_WORDS = 40
+# Upper bound on that stretch, so a span covering the whole meeting (the times
+# come from the query string) cannot make the stretch grow without limit.
+MAX_WINDOW_WORDS = 400
 
 # Up to the first colon that is followed by a space. A mic's device name can
 # hold a colon of its own ("USB Audio (8087:1024): ..."), so the label is not
@@ -176,14 +179,27 @@ def _score(wanted: set[str], text: str) -> float:
     enough that a span quoted from inside a long turn still scores in full.
     """
     tokens = _tokens(text)
-    window = max(MIN_WINDOW_WORDS, 4 * len(wanted))
+    window = min(MAX_WINDOW_WORDS, max(MIN_WINDOW_WORDS, 4 * len(wanted)))
     if len(tokens) <= window:
         return len(wanted & set(tokens)) / len(wanted)
+
+    # Slide the window one word at a time, keeping a count of each wanted
+    # word inside it: linear in the turn's length, whatever the span's size.
+    inside: dict[str, int] = {}
     best = 0
-    for start in range(len(tokens) - window + 1):
-        found = len(wanted & set(tokens[start : start + window]))
-        if found > best:
-            best = found
+    for index, token in enumerate(tokens):
+        if token in wanted:
+            inside[token] = inside.get(token, 0) + 1
+        leaving = index - window
+        if leaving >= 0:
+            gone = tokens[leaving]
+            if gone in wanted:
+                if inside[gone] == 1:
+                    del inside[gone]
+                else:
+                    inside[gone] -= 1
+        if len(inside) > best:
+            best = len(inside)
     return best / len(wanted)
 
 
