@@ -364,3 +364,28 @@ def test_signed_out_is_refused(session):
     client.defaults["SERVER_NAME"] = "localhost"
 
     assert client.get(url(recording)).status_code == 401
+
+
+@pytest.mark.django_db
+def test_a_user_with_no_workspace_is_refused():
+    """The same gate as the raw transcript: a tenant role, not just a login.
+
+    A signed-in user who belongs to no workspace is let through by the tenant
+    middleware (they must be able to create one), with no tenant on the
+    request. Without the role gate on this action they could read the cleaned
+    transcript of any recording that has no tenant.
+    """
+    outsider = User.objects.create_user(
+        username="t2_outsider", email="t2_outsider@test.com", password="TestPass123!"
+    )
+    recording = make_recording(
+        session=make_session(), transcript=RAW, transcript_clean=CLEAN
+    )
+    client = APIClient()
+    client.defaults["SERVER_NAME"] = "localhost"
+    client.force_authenticate(user=outsider)
+
+    response = client.get(url(recording))
+
+    assert response.status_code == 403
+    assert b"fifty thousand" not in response.content

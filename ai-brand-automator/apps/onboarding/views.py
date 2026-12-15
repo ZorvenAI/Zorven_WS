@@ -923,6 +923,7 @@ class MeetingRecordingViewSet(
         "list": [IsAuthenticated, IsTenantViewer],
         "retrieve": [IsAuthenticated, IsTenantViewer],
         "transcript": [IsAuthenticated, IsTenantViewer],
+        "clean_transcript": [IsAuthenticated, IsTenantViewer],
         "stop": [IsAuthenticated, IsTenantEditor],
         "destroy": [IsAuthenticated, IsTenantAdmin],
     }
