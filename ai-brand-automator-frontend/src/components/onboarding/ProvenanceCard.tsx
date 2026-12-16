@@ -1,6 +1,6 @@
 'use client';
 
-import { useId, useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { Check, FileText, Image, Loader2, Sparkles, X } from 'lucide-react';
 
 import ProvenanceValue from '@/components/onboarding/ProvenanceValue';
@@ -135,6 +135,19 @@ export default function ProvenanceCard({
   // read it and confirm or edit without leaving the card.
   const [sourceOpen, setSourceOpen] = useState(false);
   const sourcePanelId = useId();
+  const editBoxRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // The edit box is as tall as its text, so the whole value is in view from
+  // the moment Edit is pressed and stays so while typing. A fixed three rows
+  // hid most of a long value behind a small scrollbar.
+  useLayoutEffect(() => {
+    const box = editBoxRef.current;
+    if (!editing || !box) return;
+    box.style.height = 'auto';
+    // scrollHeight leaves out the borders; without them the last line clips.
+    const borders = box.offsetHeight - box.clientHeight;
+    box.style.height = `${box.scrollHeight + borders}px`;
+  }, [editing, editValue]);
 
   // What the field holds now: the reviewer's value once there is one.
   const currentValue = row.final_value ?? row.extracted_value;
@@ -343,9 +356,10 @@ export default function ProvenanceCard({
             />
           ) : (
             <textarea
+              ref={editBoxRef}
               value={editValue}
               onChange={(e) => setEditValue(e.target.value)}
-              className={`w-full rounded border border-white/20 bg-white/5 px-3 py-2 text-sm text-white placeholder-brand-silver focus:border-brand-electric focus:outline-none ${kind === 'json' ? 'font-mono' : ''}`}
+              className={`w-full rounded border border-white/20 bg-white/5 px-3 py-2 text-sm text-white placeholder-brand-silver focus:border-brand-electric focus:outline-none overflow-hidden resize-none ${kind === 'json' ? 'font-mono' : ''}`}
               rows={kind === 'json' ? 6 : 3}
               aria-label={`Edit value for ${humanFieldName(row.field_name)}`}
             />

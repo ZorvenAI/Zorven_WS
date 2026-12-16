@@ -168,6 +168,12 @@ test('view source opens under the field, with the cleaned transcript and the mis
   await expect(edit).toBeEnabled();
   await edit.click();
   await expect(mission.getByRole('textbox')).toBeVisible();
+  // The edit box shows the whole value: nothing is left to scroll to.
+  const box = mission.getByRole('textbox');
+  expect(await box.inputValue()).not.toBe('');
+  expect(
+    await box.evaluate((el) => el.scrollHeight - el.clientHeight),
+  ).toBeLessThanOrEqual(0);
   await expect(mission.getByRole('button', { name: 'Save' })).toBeEnabled();
   await expect(marked).toBeVisible();
   await mission.getByRole('button', { name: 'Cancel' }).click();
@@ -185,5 +191,51 @@ test('view source opens under the field, with the cleaned transcript and the mis
   await mission.getByRole('button', { name: 'Hide source for Mission Statement' }).click();
   await expect(panel).toHaveCount(0);
 
+  expect(writes).toEqual([]);
+});
+
+test('the edit box shows the whole value, however long', async ({ page }) => {
+  await openReview(page);
+
+  // Read-only: every editor is opened and cancelled, never saved.
+  const writes: string[] = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method()) && path.includes('/onboarding/')) {
+      writes.push(`${request.method()} ${path}`);
+    }
+  });
+
+  // Name the cards first: a card's Edit button goes away while it is edited,
+  // so a locator built on that button would stop matching mid-loop.
+  const titles = await page
+    .locator('div.rounded-lg')
+    .filter({ has: page.getByRole('button', { name: 'Edit', exact: true }) })
+    .locator('h4')
+    .allTextContents();
+  expect(titles.length).toBeGreaterThan(0);
+
+  let checked = 0;
+  let tallest = 0;
+  for (const title of [...new Set(titles)]) {
+    const cardEl = card(page, title).first();
+    await cardEl.getByRole('button', { name: 'Edit', exact: true }).click();
+    const boxes = cardEl.locator('textarea');
+    if ((await boxes.count()) > 0) {
+      const size = await boxes.first().evaluate((el) => ({
+        hidden: el.scrollHeight - el.clientHeight,
+        height: el.clientHeight,
+      }));
+      expect(size.hidden, title).toBeLessThanOrEqual(0);
+      tallest = Math.max(tallest, size.height);
+      checked += 1;
+    }
+    await cardEl.getByRole('button', { name: 'Cancel' }).click();
+  }
+
+  expect(checked).toBeGreaterThan(0);
+  // At least one value needs more than the old three-row box (76px), so
+  // this run did exercise a value that used to be cut off.
+  expect(tallest).toBeGreaterThan(76);
   expect(writes).toEqual([]);
 });

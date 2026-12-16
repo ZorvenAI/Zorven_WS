@@ -790,3 +790,80 @@ describe('ProvenanceCard source panel', () => {
     );
   });
 });
+
+describe('ProvenanceCard edit box height', () => {
+  // jsdom lays nothing out, so give the text box a content height that
+  // follows its text: 20px a line, plus a 1px border top and bottom.
+  const realScroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight');
+  const realClient = Object.getOwnPropertyDescriptor(Element.prototype, 'clientHeight');
+  const realOffset = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+  const lines = (el: Element) => (el as HTMLTextAreaElement).value.split('\n').length;
+
+  beforeEach(() => {
+    Object.defineProperty(Element.prototype, 'scrollHeight', {
+      configurable: true,
+      get(this: Element) {
+        return this.tagName === 'TEXTAREA' ? lines(this) * 20 : 0;
+      },
+    });
+    Object.defineProperty(Element.prototype, 'clientHeight', {
+      configurable: true,
+      get(this: Element) {
+        return this.tagName === 'TEXTAREA' ? 60 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.tagName === 'TEXTAREA' ? 62 : 0;
+      },
+    });
+  });
+  afterEach(() => {
+    if (realScroll) Object.defineProperty(Element.prototype, 'scrollHeight', realScroll);
+    if (realClient) Object.defineProperty(Element.prototype, 'clientHeight', realClient);
+    if (realOffset) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', realOffset);
+  });
+
+  const LONG = Array.from({ length: 12 }, (_, i) => `Line ${i + 1} of the value.`).join('\n');
+
+  it('opens tall enough to show a long value in full', () => {
+    render(<ProvenanceCard row={row({ extracted_value: LONG })} onEdit={jest.fn(async () => {})} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement;
+    expect(box.value).toBe(LONG);
+    // 12 lines at 20px, plus the two 1px borders.
+    expect(box.style.height).toBe('242px');
+  });
+
+  it('grows and shrinks with what is typed', () => {
+    render(<ProvenanceCard row={row()} onEdit={jest.fn(async () => {})} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement;
+    expect(box.style.height).toBe('22px');
+
+    fireEvent.change(box, { target: { value: 'one\ntwo\nthree\nfour\nfive' } });
+    expect(box.style.height).toBe('102px');
+
+    fireEvent.change(box, { target: { value: 'one\ntwo' } });
+    expect(box.style.height).toBe('42px');
+  });
+
+  it('sizes the JSON editor to its text too', () => {
+    const competitors = Array.from({ length: 4 }, (_, i) => ({ name: `Rival ${i}` }));
+    render(
+      <ProvenanceCard
+        row={row({ field_name: 'competitors', extracted_value: competitors })}
+        onEdit={jest.fn(async () => {})}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement;
+    expect(box.value.split('\n').length).toBeGreaterThan(6);
+    expect(box.style.height).toBe(`${box.value.split('\n').length * 20 + 2}px`);
+  });
+});
