@@ -8,7 +8,7 @@
 
 import { render, screen, waitFor, within } from '@testing-library/react';
 
-import ProvenanceDrawer from '@/components/onboarding/ProvenanceDrawer';
+import SourcePanel from '@/components/onboarding/SourcePanel';
 import type { FieldProvenanceRow } from '@/lib/onboarding-sessions';
 
 const ROW: FieldProvenanceRow = {
@@ -81,7 +81,7 @@ afterEach(() => {
 it('asks for the cleaned transcript with the field’s span, and never the raw one', async () => {
   serve(CLEAN);
 
-  render(<ProvenanceDrawer row={ROW} onClose={() => {}} />);
+  render(<SourcePanel row={ROW} id="src" label="Source for Budget" />);
   await screen.findByText('Welcome everyone.');
 
   expect(requested).toHaveLength(1);
@@ -94,7 +94,7 @@ it('asks for the cleaned transcript with the field’s span, and never the raw o
 it('shows every cleaned turn and marks the one the field came from', async () => {
   serve(CLEAN);
 
-  render(<ProvenanceDrawer row={ROW} onClose={() => {}} />);
+  render(<SourcePanel row={ROW} id="src" label="Source for Budget" />);
 
   const list = await screen.findByRole('list', { name: 'Transcript' });
   const turns = within(list).getAllByTestId('transcript-turn');
@@ -110,15 +110,50 @@ it('shows every cleaned turn and marks the one the field came from', async () =>
   ).toBeInTheDocument();
 });
 
-it('scrolls the source turn to the centre', async () => {
+/**
+ * jsdom lays nothing out, so give the pane and the source turn positions:
+ * a 200px pane at y=100, and a source turn 400px into its content.
+ */
+async function scrollTopFor(sourceHeight: number): Promise<number> {
+  const realRect = Element.prototype.getBoundingClientRect;
+  const realHeight = Object.getOwnPropertyDescriptor(Element.prototype, 'clientHeight');
+  Element.prototype.getBoundingClientRect = function (this: Element) {
+    const isPane = this.getAttribute('data-testid') === 'source-pane';
+    const isSource = this.getAttribute('data-source') === 'true';
+    const top = isPane ? 100 : isSource ? 500 : 0;
+    const height = isPane ? 200 : isSource ? sourceHeight : 0;
+    return { top, height, bottom: top + height, left: 0, right: 0, width: 0, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+  };
+  Object.defineProperty(Element.prototype, 'clientHeight', {
+    configurable: true,
+    get(this: Element) {
+      return this.getAttribute('data-testid') === 'source-pane' ? 200 : 0;
+    },
+  });
+  try {
+    render(<SourcePanel row={ROW} id="src" label="Source for Budget" />);
+    await screen.findByText('Welcome everyone.');
+    await waitFor(() => expect(screen.getByTestId('source-pane').scrollTop).not.toBe(0));
+    return screen.getByTestId('source-pane').scrollTop;
+  } finally {
+    Element.prototype.getBoundingClientRect = realRect;
+    if (realHeight) Object.defineProperty(Element.prototype, 'clientHeight', realHeight);
+  }
+}
+
+it('centres the source turn inside the panel without scrolling the page', async () => {
   serve(CLEAN);
 
-  render(<ProvenanceDrawer row={ROW} onClose={() => {}} />);
-  await screen.findByText('Welcome everyone.');
+  // 400 into the content, minus half the free space (200 - 40) / 2.
+  expect(await scrollTopFor(40)).toBe(320);
+  expect(scrolled).toEqual([]);
+});
 
-  await waitFor(() => expect(scrolled).toHaveLength(1));
-  expect(scrolled[0].text).toContain('Our budget is around fifty thousand');
-  expect(scrolled[0].arg).toEqual({ behavior: 'auto', block: 'center' });
+it('shows a source turn taller than the panel from its first line', async () => {
+  serve(CLEAN);
+
+  // A 300px turn cannot be centred in a 200px pane; its top goes to the top.
+  expect(await scrollTopFor(300)).toBe(400);
 });
 
 it('says so when the passage could not be pinpointed, and marks nothing', async () => {
@@ -128,7 +163,7 @@ it('says so when the passage could not be pinpointed, and marks nothing', async 
     source_index: null,
   });
 
-  render(<ProvenanceDrawer row={ROW} onClose={() => {}} />);
+  render(<SourcePanel row={ROW} id="src" label="Source for Budget" />);
 
   expect(
     await screen.findByText(/said at 1:10–1:16, but the exact passage could not be pinpointed/),
@@ -141,7 +176,7 @@ it('says so when the passage could not be pinpointed, and marks nothing', async 
 it('says the cleaned transcript is not ready when there is none', async () => {
   serve({ recording_id: '85', available: false, turns: [], source_index: null });
 
-  render(<ProvenanceDrawer row={ROW} onClose={() => {}} />);
+  render(<SourcePanel row={ROW} id="src" label="Source for Budget" />);
 
   expect(
     await screen.findByText(/cleaned transcript for this recording is not ready yet/),
@@ -152,7 +187,7 @@ it('says the cleaned transcript is not ready when there is none', async () => {
 it('reports a failed load', async () => {
   serve({ detail: 'boom' }, 500);
 
-  render(<ProvenanceDrawer row={ROW} onClose={() => {}} />);
+  render(<SourcePanel row={ROW} id="src" label="Source for Budget" />);
 
   expect(await screen.findByText('Failed to load transcript.')).toBeInTheDocument();
 });
@@ -169,9 +204,10 @@ it.each([
   });
 
   render(
-    <ProvenanceDrawer
+    <SourcePanel
       row={{ ...ROW, source_span: span } as unknown as FieldProvenanceRow}
-      onClose={() => {}}
+      id="src"
+      label="Source for Budget"
     />,
   );
 
@@ -187,9 +223,10 @@ it('does not load forever when the span names no recording', () => {
   serve(CLEAN);
 
   render(
-    <ProvenanceDrawer
+    <SourcePanel
       row={{ ...ROW, source_span: { media_id: 'm-1' } } as unknown as FieldProvenanceRow}
-      onClose={() => {}}
+      id="src"
+      label="Source for Budget"
     />,
   );
 
@@ -204,9 +241,10 @@ it('makes no request for a field with no transcript source', () => {
   serve(CLEAN);
 
   render(
-    <ProvenanceDrawer
+    <SourcePanel
       row={{ ...ROW, source_span: null, source_media: 7 } as FieldProvenanceRow}
-      onClose={() => {}}
+      id="src"
+      label="Source for Budget"
     />,
   );
 
@@ -214,11 +252,48 @@ it('makes no request for a field with no transcript source', () => {
   expect(requested).toEqual([]);
 });
 
-it('renders nothing without a row', () => {
+it('is a labelled region, not a dialog', async () => {
   serve(CLEAN);
 
-  const { container } = render(<ProvenanceDrawer row={null} onClose={() => {}} />);
+  render(<SourcePanel row={ROW} id="src" label="Source for Budget" />);
 
-  expect(container).toBeEmptyDOMElement();
-  expect(requested).toEqual([]);
+  const region = screen.getByRole('region', { name: 'Source for Budget' });
+  expect(region).toHaveAttribute('id', 'src');
+  expect(await within(region).findByText('Welcome everyone.')).toBeInTheDocument();
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+});
+
+describe('properties', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const fc = require('fast-check') as typeof import('fast-check');
+
+  it('marks one turn when the server names a source, none otherwise, and shows every turn', async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.stringMatching(/^[a-z]{3,12}( [a-z]{3,12}){0,5}$/), { minLength: 1, maxLength: 8 }),
+        fc.option(fc.nat(), { nil: null }),
+        async (texts, pick) => {
+          const sourceIndex = pick === null ? null : pick % texts.length;
+          serve({
+            recording_id: '85',
+            available: true,
+            turns: texts.map((text, i) => ({ speaker: '', text, is_source: i === sourceIndex })),
+            source_index: sourceIndex,
+          });
+
+          const view = render(<SourcePanel row={ROW} id="src" label="Source for Budget" />);
+          try {
+            const turns = await view.findAllByTestId('transcript-turn');
+            expect(turns.map((t) => t.querySelector('span:last-child')?.textContent)).toEqual(texts);
+            expect(turns.filter((t) => t.getAttribute('data-source') === 'true')).toHaveLength(
+              sourceIndex === null ? 0 : 1,
+            );
+          } finally {
+            view.unmount();
+          }
+        },
+      ),
+      { numRuns: 25 },
+    );
+  });
 });

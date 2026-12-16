@@ -2,7 +2,7 @@
  * K-01 + K-02 — KeyFindingsReview component tests.
  */
 
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 
 import KeyFindingsReview from '@/components/onboarding/KeyFindingsReview';
 import type {
@@ -239,18 +239,63 @@ it('renders dropped_ungrounded count visibly (AC-1)', async () => {
   });
 });
 
-it('opens provenance drawer when source indicator is clicked (AC-2)', async () => {
+it('opens the source inside the card, not in a drawer (AC-2)', async () => {
   setupMocks();
   render(<KeyFindingsReview sessionId="sess-1" />);
   await waitFor(() => {
     expect(screen.getByText('Company Name')).toBeInTheDocument();
   });
 
-  const viewSourceBtn = screen.getByLabelText(/View source for Company Name/);
-  fireEvent.click(viewSourceBtn);
+  fireEvent.click(screen.getByLabelText(/View source for Company Name/));
+
+  const region = await screen.findByRole('region', { name: 'Source for Company Name' });
+  expect(await within(region).findByText('Hello')).toBeInTheDocument();
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  // The panel belongs to the card it was opened from.
+  const card = screen.getByText('Company Name').closest('div.rounded-lg');
+  expect(card).toContainElement(region);
+  expect(mockApi.getCleanTranscript).toHaveBeenCalledWith('10', { t_start: 12.5, t_end: 18 });
+});
+
+it('keeps one card’s source open when another is opened', async () => {
+  setupMocks({}, [
+    makeRow(),
+    makeRow({
+      id: 2,
+      field_name: 'brand_voice',
+      source_span: { recording_id: '10', t_start: 40, t_end: 44 },
+    }),
+  ]);
+  mockApi.getCleanTranscript.mockClear();
+  render(<KeyFindingsReview sessionId="sess-1" />);
+  await waitFor(() => {
+    expect(screen.getByText('Brand Voice')).toBeInTheDocument();
+  });
+
+  fireEvent.click(screen.getByLabelText(/View source for Company Name/));
+  fireEvent.click(screen.getByLabelText(/View source for Brand Voice/));
+
+  expect(await screen.findByRole('region', { name: 'Source for Company Name' })).toBeInTheDocument();
+  expect(await screen.findByRole('region', { name: 'Source for Brand Voice' })).toBeInTheDocument();
+  // One request each: each asks for a different passage to be marked.
+  await waitFor(() => expect(mockApi.getCleanTranscript).toHaveBeenCalledTimes(2));
+  expect(mockApi.getCleanTranscript).toHaveBeenCalledWith('10', { t_start: 40, t_end: 44 });
+});
+
+it('confirms a field while its source is open', async () => {
+  setupMocks();
+  mockApi.confirmProvenance.mockClear();
+  render(<KeyFindingsReview sessionId="sess-1" />);
+  await waitFor(() => {
+    expect(screen.getByText('Company Name')).toBeInTheDocument();
+  });
+
+  fireEvent.click(screen.getByLabelText(/View source for Company Name/));
+  await screen.findByRole('region', { name: 'Source for Company Name' });
+  fireEvent.click(screen.getByText('Confirm'));
 
   await waitFor(() => {
-    expect(screen.getByRole('dialog', { name: /Source evidence/ })).toBeInTheDocument();
+    expect(mockApi.confirmProvenance).toHaveBeenCalledWith(1);
   });
 });
 

@@ -112,30 +112,40 @@ test('an AI-generated value is formatted, not raw markdown', async ({ page }) =>
   }
 });
 
-test('view source shows the cleaned transcript and marks the turn the mission came from', async ({ page }) => {
+test('view source opens under the field, with the cleaned transcript and the mission turn marked', async ({ page }) => {
   await openReview(page);
 
   // The raw transcript repeats each sentence once per mic; it is the legal
   // record and must not be what "View source" fetches.
   const transcriptCalls: string[] = [];
+  // This spec is read-only: the local stack is the production database.
+  const writes: string[] = [];
   page.on('request', (request) => {
     const path = new URL(request.url()).pathname;
     if (/\/recordings\/[^/]+\/(clean-)?transcript\/$/.test(path)) {
       transcriptCalls.push(path);
     }
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method()) && path.includes('/onboarding/')) {
+      writes.push(`${request.method()} ${path}`);
+    }
   });
 
-  await card(page, 'Mission Statement')
-    .getByRole('button', { name: 'View source for Mission Statement' })
-    .click();
+  const mission = card(page, 'Mission Statement');
+  const scrollBefore = await page.evaluate(() => window.scrollY);
+  await mission.getByRole('button', { name: 'View source for Mission Statement' }).click();
 
-  const drawer = page.getByRole('dialog', { name: 'Source evidence' });
+  // Inside the card: no drawer, no dialog over the page.
+  const panel = mission.getByRole('region', { name: 'Source for Mission Statement' });
   await expect(
-    drawer.getByText(/Highlighted: where this was said .* in the cleaned transcript/),
+    panel.getByText(/Highlighted: where this was said .* in the cleaned transcript/),
   ).toBeVisible();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(
+    mission.getByRole('button', { name: 'Hide source for Mission Statement' }),
+  ).toHaveAttribute('aria-expanded', 'true');
 
   // One cleaned turn is the source, not one line per microphone.
-  const marked = drawer.locator('[data-source="true"]');
+  const marked = panel.locator('[data-source="true"]');
   await expect(marked).toHaveCount(1);
   await expect(marked.getByText('Source')).toBeVisible();
 
@@ -143,14 +153,37 @@ test('view source shows the cleaned transcript and marks the turn the mission ca
   expect(transcriptCalls.every((path) => path.endsWith('/clean-transcript/'))).toBe(true);
 
   // Centred: the marked turn sits within the middle half of the scrolling pane.
-  const pane = drawer.getByTestId('source-pane');
+  const pane = panel.getByTestId('source-pane');
   const paneBox = await pane.boundingBox();
   const lineBox = await marked.first().boundingBox();
   expect(paneBox && lineBox).toBeTruthy();
   const lineMid = lineBox!.y + lineBox!.height / 2;
   expect(lineMid).toBeGreaterThan(paneBox!.y + paneBox!.height * 0.25);
   expect(lineMid).toBeLessThan(paneBox!.y + paneBox!.height * 0.75);
+  // Centring scrolled the pane, not the page under the reviewer.
+  expect(await page.evaluate(() => window.scrollY)).toBe(scrollBefore);
 
-  // Nothing else is tinted as "now playing".
-  await expect(drawer.locator('.bg-brand-electric\\/10')).toHaveCount(0);
+  // The value can be edited with the source still in view. Cancel, never Save.
+  const edit = mission.getByRole('button', { name: 'Edit', exact: true });
+  await expect(edit).toBeEnabled();
+  await edit.click();
+  await expect(mission.getByRole('textbox')).toBeVisible();
+  await expect(mission.getByRole('button', { name: 'Save' })).toBeEnabled();
+  await expect(marked).toBeVisible();
+  await mission.getByRole('button', { name: 'Cancel' }).click();
+  await expect(mission.getByRole('textbox')).toHaveCount(0);
+  await expect(panel).toBeVisible();
+
+  // A second field's source opens without closing the first.
+  const other = page
+    .getByRole('button', { name: /^View source for (?!Mission Statement)/ })
+    .first();
+  await other.click();
+  await expect(page.getByRole('region', { name: /^Source for / })).toHaveCount(2);
+
+  // Pressing the button again closes it.
+  await mission.getByRole('button', { name: 'Hide source for Mission Statement' }).click();
+  await expect(panel).toHaveCount(0);
+
+  expect(writes).toEqual([]);
 });
