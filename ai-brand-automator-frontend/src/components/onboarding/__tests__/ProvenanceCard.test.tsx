@@ -913,3 +913,61 @@ describe('ProvenanceCard edit box height', () => {
     expect(box.style.height).toBe(`${box.value.split('\n').length * 20 + 2}px`);
   });
 });
+
+describe('ProvenanceCard edit again', () => {
+  const STATUSES = ['PENDING', 'CONFIRMED', 'EDITED', 'CONFLICT'] as const;
+
+  it.each(STATUSES)('offers Edit on a %s field', (status) => {
+    render(<ProvenanceCard row={row({ status })} onEdit={jest.fn(async () => {})} />);
+
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled();
+  });
+
+  it.each(STATUSES)('offers no Edit on a %s field the reviewer may not edit', (status) => {
+    render(<ProvenanceCard row={row({ status })} />);
+
+    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
+  });
+
+  it('edits an already edited value, starting from the reviewer’s last value', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    const edited = row({ status: 'EDITED', final_value: 'To be the town’s livng room' });
+    const view = render(<ProvenanceCard row={edited} onEdit={onEdit} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement;
+    expect(box.value).toBe('To be the town’s livng room');
+    fireEvent.change(box, { target: { value: 'To be the town’s living room' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(onEdit).toHaveBeenLastCalledWith(expect.anything(), 'To be the town’s living room'),
+    );
+
+    // The page reloads the row after a save; Edit is there again, any number of times.
+    view.rerender(
+      <ProvenanceCard
+        row={{ ...edited, final_value: 'To be the town’s living room' }}
+        onEdit={onEdit}
+      />,
+    );
+    await waitFor(() => expect(screen.queryByRole('textbox')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Third version' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onEdit).toHaveBeenLastCalledWith(expect.anything(), 'Third version'));
+    expect(onEdit).toHaveBeenCalledTimes(2);
+  });
+
+  it('still offers Confirm only where there is something to confirm', () => {
+    render(
+      <ProvenanceCard
+        row={row({ status: 'EDITED' })}
+        onEdit={jest.fn(async () => {})}
+        onConfirm={jest.fn(async () => {})}
+      />,
+    );
+
+    expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull();
+  });
+});

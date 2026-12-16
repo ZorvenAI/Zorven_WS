@@ -1688,6 +1688,18 @@ class FieldProvenanceViewSet(
         final_text = _as_text(final_value)
         distance = levenshtein(extracted_text, final_text)
 
+        # An EDITED row can be edited again. Saving it with the value it
+        # already holds is not a new correction: no review event and no
+        # golden candidate, or a pick (#728) re-saved untouched would enter
+        # the dataset as a human edit. The row and, for an Admin, the profile
+        # are still written, so an Admin can put an Editor's value into the
+        # profile by saving it as it stands.
+        unchanged = (
+            not picked
+            and row.status == ProvenanceStatus.EDITED
+            and _canonical(row.final_value) == _canonical(final_value)
+        )
+
         row.final_value = final_value
         row.status = ProvenanceStatus.EDITED
         row.reviewed_by = request.user if request.user.is_authenticated else None
@@ -1711,6 +1723,9 @@ class FieldProvenanceViewSet(
         # review but must not reach the profile through this side door.
         if IsTenantAdmin().has_permission(request, self):
             _write_reviewed_value(row)
+
+        if unchanged:
+            return Response(self.get_serializer(row).data)
 
         emit_provenance_reviewed(
             tenant_id=row.tenant_id,

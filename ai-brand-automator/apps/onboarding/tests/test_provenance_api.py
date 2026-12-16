@@ -239,6 +239,35 @@ def test_edit_preserves_extracted_value(public_tenant, admin):
     assert row.reviewed_at is not None
 
 
+def test_an_edited_value_can_be_edited_again(public_tenant, admin):
+    """A reviewer who mistypes a correction must be able to correct it.
+
+    The review card used to hide Edit once a row was EDITED. The endpoint
+    never refused a second edit; this pins that, and that every later edit is
+    still measured against the agent's proposal, not the previous correction.
+    """
+    row = make_provenance(
+        tenant=public_tenant,
+        field_name="legal_name",
+        extracted_value="Acme Ltd",
+        classification=FieldClassification.KEY,
+    )
+    client = client_for(admin, public_tenant)
+
+    for value in ("Acme Limted", "Acme Limited", "Acme Limited (UK)"):
+        response = client.post(
+            f"{PROVENANCE}{row.pk}/edit/", {"final_value": value}, format="json"
+        )
+
+        assert response.status_code == 200, response.data
+        assert response.data["status"] == ProvenanceStatus.EDITED
+        assert response.data["final_value"] == value
+        row.refresh_from_db()
+        assert row.final_value == value
+        assert row.status == ProvenanceStatus.EDITED
+        assert row.extracted_value == "Acme Ltd"
+
+
 def test_an_edit_of_a_json_value_round_trips(public_tenant, admin):
     row = make_provenance(
         tenant=public_tenant,

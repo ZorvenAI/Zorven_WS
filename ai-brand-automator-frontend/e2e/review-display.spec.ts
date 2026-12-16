@@ -313,3 +313,31 @@ test('editing a long value near the end of the list keeps the view still and sur
   await target!.getByRole('button', { name: 'Cancel' }).click();
   expect(writes).toEqual([]);
 });
+
+test('a field that was already edited can be edited again', async ({ page }) => {
+  await openReview(page);
+
+  // Read-only: the editor is opened and cancelled, never saved.
+  const writes: string[] = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method()) && path.includes('/onboarding/')) {
+      writes.push(`${request.method()} ${path}`);
+    }
+  });
+
+  const edited = page
+    .locator('div.rounded-lg')
+    .filter({ has: page.getByRole('heading', { level: 4 }) })
+    .filter({ has: page.getByText('EDITED', { exact: true }) });
+  test.skip((await edited.count()) === 0, 'this session has no edited field to check');
+
+  const first = edited.first();
+  const editButton = first.getByRole('button', { name: 'Edit', exact: true });
+  await expect(editButton).toBeEnabled();
+  await editButton.click();
+  await expect(first.getByRole('button', { name: 'Save' })).toBeEnabled();
+  await first.getByRole('button', { name: 'Cancel' }).click();
+
+  expect(writes).toEqual([]);
+});
