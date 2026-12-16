@@ -16,7 +16,6 @@ import {
 
 import { useTenantRole } from '@/hooks/useTenantRole';
 import ProvenanceCard, { editErrorMessage } from '@/components/onboarding/ProvenanceCard';
-import ProvenanceDrawer from '@/components/onboarding/ProvenanceDrawer';
 import {
   confirmProvenance,
   editProvenance,
@@ -61,7 +60,6 @@ export default function KeyFindingsReview({
   const [initialLoading, setInitialLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [drawerRow, setDrawerRow] = useState<FieldProvenanceRow | null>(null);
   const [secondaryOpen, setSecondaryOpen] = useState<Record<number, boolean>>({});
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -307,7 +305,6 @@ export default function KeyFindingsReview({
               <ProvenanceCard
                 key={row.id}
                 row={row}
-                onViewSource={setDrawerRow}
                 onConfirm={
                   row.classification === 'KEY'
                     ? confirmCallbackForKey
@@ -417,7 +414,6 @@ export default function KeyFindingsReview({
                   <ProvenanceCard
                     key={row.id}
                     row={row}
-                    onViewSource={setDrawerRow}
                     onConfirm={confirmCallbackForKey}
                     onEdit={editCallbackForKey}
                   />
@@ -449,7 +445,6 @@ export default function KeyFindingsReview({
                       <ProvenanceCard
                         key={row.id}
                         row={row}
-                        onViewSource={setDrawerRow}
                         onConfirm={confirmCallbackForSecondary}
                         onEdit={editCallbackForSecondary}
                       />
@@ -508,9 +503,6 @@ export default function KeyFindingsReview({
           )}
         </div>
       )}
-
-      {/* Provenance evidence drawer */}
-      <ProvenanceDrawer row={drawerRow} onClose={() => setDrawerRow(null)} />
     </div>
   );
 }

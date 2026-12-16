@@ -51,7 +51,6 @@ describe('ProvenanceCard origin', () => {
           source_recording: null,
           source_span: null,
         })}
-        onViewSource={jest.fn()}
       />,
     );
 
@@ -60,7 +59,7 @@ describe('ProvenanceCard origin', () => {
   });
 
   it('does not label an extracted value', () => {
-    render(<ProvenanceCard row={row()} onViewSource={jest.fn()} />);
+    render(<ProvenanceCard row={row()} />);
 
     expect(screen.queryByText('AI-generated')).toBeNull();
   });
@@ -632,6 +631,162 @@ describe('ProvenanceCard conflict candidates (#725)', () => {
         unmount();
       }),
       { numRuns: 50 },
+    );
+  });
+});
+
+describe('ProvenanceCard source panel', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const fc = require('fast-check') as typeof import('fast-check');
+
+  // The card, the panel, `getCleanTranscript` and `apiClient` all run for
+  // real; jsdom has no network, so `fetch` is the one stand-in.
+  const CLEAN = {
+    recording_id: '3',
+    available: true,
+    turns: [
+      { speaker: 'Asha', text: 'Welcome everyone.', is_source: false },
+      { speaker: 'Ravi', text: 'We want to be the town’s living room.', is_source: true },
+    ],
+    source_index: 1,
+  };
+  const realFetch = global.fetch;
+  let requested: string[];
+
+  beforeEach(() => {
+    requested = [];
+    global.fetch = (async (input: RequestInfo | URL) => {
+      requested.push(String(input));
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => CLEAN,
+        text: async () => JSON.stringify(CLEAN),
+      } as Response;
+    }) as typeof fetch;
+  });
+  afterEach(() => {
+    global.fetch = realFetch;
+  });
+
+  const toggle = () => screen.getByRole('button', { name: /source for Vision Statement/ });
+  const panel = () => screen.queryByRole('region', { name: 'Source for Vision Statement' });
+
+  it('starts closed and asks for nothing', () => {
+    render(<ProvenanceCard row={row()} />);
+
+    expect(toggle()).toHaveAttribute('aria-expanded', 'false');
+    expect(toggle()).toHaveTextContent('View source');
+    expect(panel()).toBeNull();
+    expect(requested).toEqual([]);
+  });
+
+  it('opens under the value, and closes again', async () => {
+    render(<ProvenanceCard row={row()} />);
+
+    fireEvent.click(toggle());
+
+    expect(await screen.findByText('Welcome everyone.')).toBeInTheDocument();
+    const region = panel();
+    expect(region).not.toBeNull();
+    expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    expect(toggle()).toHaveAttribute('aria-controls', region!.id);
+    expect(toggle()).toHaveTextContent('Hide source');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(requested).toHaveLength(1);
+    expect(requested[0]).toContain('/onboarding/recordings/3/clean-transcript/?t_start=10&t_end=14');
+
+    fireEvent.click(toggle());
+
+    expect(panel()).toBeNull();
+    expect(toggle()).toHaveTextContent('View source');
+  });
+
+  it('offers the source without any callback from the page', () => {
+    render(<ProvenanceCard row={row({ source_span: null, source_media: 7 })} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /View source/ }));
+
+    expect(screen.getByText('Media source #7')).toBeInTheDocument();
+    expect(requested).toEqual([]);
+  });
+
+  it('keeps the source in view through edit and save', async () => {
+    const onEdit = jest.fn<Promise<void>, [FieldProvenanceRow, unknown]>(async () => {});
+    render(<ProvenanceCard row={row()} onEdit={onEdit} />);
+    fireEvent.click(toggle());
+    await screen.findByText('Welcome everyone.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(panel()).not.toBeNull();
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'The town’s living room' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() =>
+      expect(onEdit).toHaveBeenCalledWith(expect.anything(), 'The town’s living room'),
+    );
+    await waitFor(() => expect(screen.queryByRole('textbox')).toBeNull());
+    expect(panel()).not.toBeNull();
+    expect(screen.getByText('Welcome everyone.')).toBeInTheDocument();
+    // The transcript was not fetched again for the edit.
+    expect(requested).toHaveLength(1);
+  });
+
+  it('keeps the editor and the source when a save is refused', async () => {
+    const onEdit = jest.fn(async () => {
+      throw new Error('API 400: {"final_value":["Too long."]}');
+    });
+    render(<ProvenanceCard row={row()} onEdit={onEdit} />);
+    fireEvent.click(toggle());
+    await screen.findByText('Welcome everyone.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Too long.');
+    expect(screen.getByRole('textbox')).toBeInTheDocument();
+    expect(panel()).not.toBeNull();
+  });
+
+  it('cancelling an edit leaves the source open', async () => {
+    render(<ProvenanceCard row={row()} onEdit={jest.fn(async () => {})} />);
+    fireEvent.click(toggle());
+    await screen.findByText('Welcome everyone.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(panel()).not.toBeNull();
+  });
+
+  it('confirms with the source open', async () => {
+    const onConfirm = jest.fn<Promise<void>, [FieldProvenanceRow]>(async () => {});
+    render(<ProvenanceCard row={row()} onConfirm={onConfirm} />);
+    fireEvent.click(toggle());
+    await screen.findByText('Welcome everyone.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+
+    await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(1));
+    expect(panel()).not.toBeNull();
+  });
+
+  it('is open exactly after an odd number of presses', () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 0, max: 12 }), (presses) => {
+        const view = render(<ProvenanceCard row={row()} />);
+        try {
+          for (let i = 0; i < presses; i += 1) fireEvent.click(toggle());
+          const open = presses % 2 === 1;
+          expect(panel() !== null).toBe(open);
+          expect(toggle()).toHaveAttribute('aria-expanded', String(open));
+        } finally {
+          view.unmount();
+        }
+      }),
+      { numRuns: 30 },
     );
   });
 });

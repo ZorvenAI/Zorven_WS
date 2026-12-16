@@ -1,9 +1,10 @@
 'use client';
 
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { Check, FileText, Image, Loader2, Sparkles, X } from 'lucide-react';
 
 import ProvenanceValue from '@/components/onboarding/ProvenanceValue';
+import SourcePanel from '@/components/onboarding/SourcePanel';
 import {
   BudgetEditor,
   SalesChannelsEditor,
@@ -109,7 +110,6 @@ function collectMessages(value: unknown): string[] {
 
 interface ProvenanceCardProps {
   row: FieldProvenanceRow;
-  onViewSource?: (row: FieldProvenanceRow) => void;
   onConfirm?: (row: FieldProvenanceRow) => Promise<void>;
   onEdit?: (
     row: FieldProvenanceRow,
@@ -120,7 +120,6 @@ interface ProvenanceCardProps {
 
 export default function ProvenanceCard({
   row,
-  onViewSource,
   onConfirm,
   onEdit,
 }: ProvenanceCardProps) {
@@ -132,6 +131,10 @@ export default function ProvenanceCard({
   const [saving, setSaving] = useState(false);
   const [pickingIndex, setPickingIndex] = useState<number | null>(null);
   const [pickError, setPickError] = useState<string | null>(null);
+  // The source opens under the value, inside the card, so the reviewer can
+  // read it and confirm or edit without leaving the card.
+  const [sourceOpen, setSourceOpen] = useState(false);
+  const sourcePanelId = useId();
 
   // What the field holds now: the reviewer's value once there is one.
   const currentValue = row.final_value ?? row.extracted_value;
@@ -392,19 +395,21 @@ export default function ProvenanceCard({
           </div>
         )}
 
-        {hasSource && onViewSource && (
+        {hasSource && (
           <button
             type="button"
-            onClick={() => onViewSource(row)}
+            onClick={() => setSourceOpen((open) => !open)}
             className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-brand-electric hover:bg-white/10"
-            aria-label={`View source for ${humanFieldName(row.field_name)}`}
+            aria-label={`${sourceOpen ? 'Hide' : 'View'} source for ${humanFieldName(row.field_name)}`}
+            aria-expanded={sourceOpen}
+            aria-controls={sourcePanelId}
           >
             {row.source_span ? (
               <FileText className="h-3.5 w-3.5" aria-hidden />
             ) : (
               <Image className="h-3.5 w-3.5" aria-hidden />
             )}
-            View source
+            {sourceOpen ? 'Hide source' : 'View source'}
           </button>
         )}
 
@@ -433,6 +438,14 @@ export default function ProvenanceCard({
           </button>
         )}
       </div>
+
+      {hasSource && sourceOpen && (
+        <SourcePanel
+          row={row}
+          id={sourcePanelId}
+          label={`Source for ${humanFieldName(row.field_name)}`}
+        />
+      )}
     </div>
   );
 }
