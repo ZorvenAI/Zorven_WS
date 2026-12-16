@@ -220,6 +220,78 @@ def test_a_refused_edit_sends_nothing(tenant, session, admin, eager_oia):  # noq
     assert eager_oia == []
 
 
+# ── editing again ─────────────────────────────────────────────────────
+
+
+def test_each_changed_edit_sends_its_own_candidate(
+    tenant, session, admin, eager_oia  # noqa: F811
+):
+    row = _row(session)
+
+    with TestCase.captureOnCommitCallbacks(execute=True):
+        first = _edit(admin, tenant, row, "We roast and sell coffee")
+        second = _edit(admin, tenant, row, "We roast and sell great coffee")
+
+    assert first.status_code == 200, first.data
+    assert second.status_code == 200, second.data
+    assert [c["input_context"]["admin_final_value"] for c in eager_oia] == [
+        "We roast and sell coffee",
+        "We roast and sell great coffee",
+    ]
+    # Each is measured against the agent's proposal, not the previous edit.
+    assert {c["input_context"]["extracted_value"] for c in eager_oia} == {
+        "We roast coffee"
+    }
+
+
+def test_saving_an_edited_value_unchanged_sends_nothing_more(
+    tenant, session, admin, eager_oia  # noqa: F811
+):
+    row = _row(session)
+
+    with TestCase.captureOnCommitCallbacks(execute=True):
+        _edit(admin, tenant, row, "We roast and sell coffee")
+        again = _edit(admin, tenant, row, "We roast and sell coffee")
+
+    assert again.status_code == 200, again.data
+    assert again.data["final_value"] == "We roast and sell coffee"
+    assert len(eager_oia) == 1, "an unchanged save was recorded as a correction"
+
+
+def test_a_pick_saved_again_unchanged_stays_out_of_the_dataset(
+    tenant, session, admin, eager_oia  # noqa: F811
+):
+    row = _dispute(tenant, session, "challenger")
+
+    with TestCase.captureOnCommitCallbacks(execute=True):
+        picked = _edit(admin, tenant, row, "challenger", from_candidate=True)
+        again = _edit(admin, tenant, row, "challenger")
+
+    assert picked.status_code == 200, picked.data
+    assert again.status_code == 200, again.data
+    assert eager_oia == []
+
+
+def test_an_admin_saving_an_editors_value_unchanged_still_writes_the_profile(
+    tenant, session, admin, eager_oia  # noqa: F811
+):
+    row = _row(session)
+    editor = member(tenant, Membership.Role.EDITOR, "edit_again_editor")
+
+    with TestCase.captureOnCommitCallbacks(execute=True):
+        by_editor = _edit(editor, tenant, row, "We roast and sell coffee")
+        session.company.refresh_from_db()
+        before = getattr(session.company, FIELD)
+        by_admin = _edit(admin, tenant, row, "We roast and sell coffee")
+
+    assert by_editor.status_code == 200, by_editor.data
+    assert by_admin.status_code == 200, by_admin.data
+    assert before != "We roast and sell coffee", "an Editor's edit reached the profile"
+    session.company.refresh_from_db()
+    assert getattr(session.company, FIELD) == "We roast and sell coffee"
+    assert len(eager_oia) == 1
+
+
 # ── what never fed the golden dataset still doesn't ───────────────────
 
 
