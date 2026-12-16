@@ -280,11 +280,10 @@ export default function ProvenanceCard({
 
   const canConfirm =
     onConfirm && (row.status === 'PENDING' || row.status === 'CONFLICT');
-  const canEdit =
-    onEdit &&
-    (row.status === 'PENDING' ||
-      row.status === 'CONFIRMED' ||
-      row.status === 'CONFLICT');
+  // Every status can be edited, an EDITED one included: a reviewer who
+  // mistypes a correction has to be able to correct it again. Only the role
+  // decides (no `onEdit` means this reviewer may not edit this field).
+  const canEdit = Boolean(onEdit);
 
   return (
     <div className="rounded-lg border border-white/10 bg-white/5 p-4">
