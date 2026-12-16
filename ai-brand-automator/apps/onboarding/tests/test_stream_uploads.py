@@ -428,3 +428,58 @@ def test_a_single_mic_recording_reports_no_streams(editor, recording):
     response = client_for(editor).get(f"{RECORDINGS}{recording.pk}/")
 
     assert response.data["stream_count"] == 0
+
+
+# ── who may ask for an upload session ─────────────────────────────────
+
+
+def _member(tenant, role, name):
+    user = User.objects.create_user(name, f"{name}@test.com", "TestPass123!")
+    Membership.objects.create(user=user, tenant=tenant, role=role)
+    return user
+
+
+def test_a_viewer_cannot_get_an_upload_session(public_tenant, recording):
+    """The session URL accepts the meeting's audio bytes. A Viewer may read
+    a recording, not write one; before this gate any signed-in user got one."""
+    viewer = _member(public_tenant, Membership.Role.VIEWER, "o07_viewer")
+    seed_streams(recording, 1)
+
+    response = client_for(viewer).post(
+        session_url(recording), {"stream_index": 0}, format="json"
+    )
+
+    assert response.status_code == 403
+    assert b"session_url" not in response.content
+    assert b"upload.example" not in response.content
+
+
+def test_a_user_with_no_workspace_cannot_get_an_upload_session(recording):
+    """No membership anywhere: the middleware lets the request through with
+    no tenant, so the role check is the only thing in the way."""
+    outsider = User.objects.create_user(
+        "o07_outsider", "o07_outsider@test.com", "TestPass123!"
+    )
+    MeetingRecording.objects.filter(pk=recording.pk).update(tenant=None)
+    recording.refresh_from_db()
+    seed_streams(recording, 1)
+
+    response = client_for(outsider).post(
+        session_url(recording), {"stream_index": 0}, format="json"
+    )
+
+    assert response.status_code == 403
+    assert b"upload.example" not in response.content
+
+
+@pytest.mark.parametrize("role", [Membership.Role.EDITOR, Membership.Role.ADMIN])
+def test_the_roles_that_record_still_get_their_session(public_tenant, recording, role):
+    user = _member(public_tenant, role, f"o07_{role}_gate")
+    streams = seed_streams(recording, 1)
+
+    response = client_for(user).post(
+        session_url(recording), {"stream_index": 0}, format="json"
+    )
+
+    assert response.status_code == 200, response.data
+    assert response.data["session_url"] == streams[0]["session_url"]
