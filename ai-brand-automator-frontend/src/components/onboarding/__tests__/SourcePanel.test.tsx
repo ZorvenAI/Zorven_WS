@@ -110,17 +110,18 @@ it('shows every cleaned turn and marks the one the field came from', async () =>
   ).toBeInTheDocument();
 });
 
-it('centres the source turn inside the panel without scrolling the page', async () => {
-  serve(CLEAN);
-  // jsdom lays nothing out, so give the pane and the source turn positions:
-  // a 200px pane at y=100, and a 40px source turn 400px into its content.
+/**
+ * jsdom lays nothing out, so give the pane and the source turn positions:
+ * a 200px pane at y=100, and a source turn 400px into its content.
+ */
+async function scrollTopFor(sourceHeight: number): Promise<number> {
   const realRect = Element.prototype.getBoundingClientRect;
   const realHeight = Object.getOwnPropertyDescriptor(Element.prototype, 'clientHeight');
   Element.prototype.getBoundingClientRect = function (this: Element) {
     const isPane = this.getAttribute('data-testid') === 'source-pane';
     const isSource = this.getAttribute('data-source') === 'true';
     const top = isPane ? 100 : isSource ? 500 : 0;
-    const height = isPane ? 200 : isSource ? 40 : 0;
+    const height = isPane ? 200 : isSource ? sourceHeight : 0;
     return { top, height, bottom: top + height, left: 0, right: 0, width: 0, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
   };
   Object.defineProperty(Element.prototype, 'clientHeight', {
@@ -129,18 +130,30 @@ it('centres the source turn inside the panel without scrolling the page', async 
       return this.getAttribute('data-testid') === 'source-pane' ? 200 : 0;
     },
   });
-
   try {
     render(<SourcePanel row={ROW} id="src" label="Source for Budget" />);
     await screen.findByText('Welcome everyone.');
-
-    // 400 into the content, minus half the free space (200 - 40) / 2.
-    await waitFor(() => expect(screen.getByTestId('source-pane').scrollTop).toBe(320));
-    expect(scrolled).toEqual([]);
+    await waitFor(() => expect(screen.getByTestId('source-pane').scrollTop).not.toBe(0));
+    return screen.getByTestId('source-pane').scrollTop;
   } finally {
     Element.prototype.getBoundingClientRect = realRect;
     if (realHeight) Object.defineProperty(Element.prototype, 'clientHeight', realHeight);
   }
+}
+
+it('centres the source turn inside the panel without scrolling the page', async () => {
+  serve(CLEAN);
+
+  // 400 into the content, minus half the free space (200 - 40) / 2.
+  expect(await scrollTopFor(40)).toBe(320);
+  expect(scrolled).toEqual([]);
+});
+
+it('shows a source turn taller than the panel from its first line', async () => {
+  serve(CLEAN);
+
+  // A 300px turn cannot be centred in a 200px pane; its top goes to the top.
+  expect(await scrollTopFor(300)).toBe(400);
 });
 
 it('says so when the passage could not be pinpointed, and marks nothing', async () => {

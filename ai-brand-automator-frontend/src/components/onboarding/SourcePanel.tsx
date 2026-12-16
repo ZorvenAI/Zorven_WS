@@ -98,10 +98,10 @@ export default function SourcePanel({ row, id, label }: SourcePanelProps) {
     const paneBox = pane.getBoundingClientRect();
     const sourceBox = source.getBoundingClientRect();
     const offsetInPane = sourceBox.top - paneBox.top + pane.scrollTop;
-    pane.scrollTop = Math.max(
-      0,
-      offsetInPane - (pane.clientHeight - sourceBox.height) / 2,
-    );
+    // A turn taller than the pane has no free space to share out: show it
+    // from its first line, so the speaker and the start are not cut off.
+    const freeSpace = Math.max(0, pane.clientHeight - sourceBox.height);
+    pane.scrollTop = Math.max(0, offsetInPane - freeSpace / 2);
   }, [transcript]);
 
   const span = row.source_span;
