@@ -143,10 +143,33 @@ export default function ProvenanceCard({
   useLayoutEffect(() => {
     const box = editBoxRef.current;
     if (!editing || !box) return;
-    box.style.height = 'auto';
-    // scrollHeight leaves out the borders; without them the last line clips.
-    const borders = box.offsetHeight - box.clientHeight;
-    box.style.height = `${box.scrollHeight + borders}px`;
+
+    const fit = () => {
+      // Measuring means collapsing the box for a moment. Hold its wrapper at
+      // its present height meanwhile: otherwise the page gets shorter, the
+      // browser pulls the scroll position up to fit, and never puts it back.
+      const wrapper = box.parentElement;
+      const held = wrapper ? wrapper.style.minHeight : '';
+      if (wrapper) wrapper.style.minHeight = `${wrapper.offsetHeight}px`;
+      box.style.height = 'auto';
+      // scrollHeight leaves out the borders; without them the last line clips.
+      const borders = box.offsetHeight - box.clientHeight;
+      box.style.height = `${box.scrollHeight + borders}px`;
+      if (wrapper) wrapper.style.minHeight = held;
+    };
+    fit();
+
+    // A narrower box wraps the same text onto more lines (window resized,
+    // zoom, a scrollbar appearing), so fit again whenever the width changes.
+    if (typeof ResizeObserver === 'undefined') return;
+    let width = box.offsetWidth;
+    const observer = new ResizeObserver(() => {
+      if (box.offsetWidth === width) return;
+      width = box.offsetWidth;
+      fit();
+    });
+    observer.observe(box);
+    return () => observer.disconnect();
   }, [editing, editValue]);
 
   // What the field holds now: the reviewer's value once there is one.
@@ -359,7 +382,7 @@ export default function ProvenanceCard({
               ref={editBoxRef}
               value={editValue}
               onChange={(e) => setEditValue(e.target.value)}
-              className={`w-full rounded border border-white/20 bg-white/5 px-3 py-2 text-sm text-white placeholder-brand-silver focus:border-brand-electric focus:outline-none overflow-hidden resize-none ${kind === 'json' ? 'font-mono' : ''}`}
+              className={`w-full rounded border border-white/20 bg-white/5 px-3 py-2 text-sm text-white placeholder-brand-silver focus:border-brand-electric focus:outline-none overflow-y-auto resize-none ${kind === 'json' ? 'font-mono' : ''}`}
               rows={kind === 'json' ? 6 : 3}
               aria-label={`Edit value for ${humanFieldName(row.field_name)}`}
             />

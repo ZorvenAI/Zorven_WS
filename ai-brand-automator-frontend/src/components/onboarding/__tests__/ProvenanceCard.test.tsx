@@ -851,6 +851,52 @@ describe('ProvenanceCard edit box height', () => {
     expect(box.style.height).toBe('42px');
   });
 
+  it('fits again when the box gets narrower and the text re-wraps', () => {
+    // jsdom has no ResizeObserver; this stands in for the browser's, and
+    // lets the test say "the width changed".
+    const observers: Array<() => void> = [];
+    const realObserver = (global as { ResizeObserver?: unknown }).ResizeObserver;
+    (global as { ResizeObserver?: unknown }).ResizeObserver = class {
+      constructor(private readonly callback: () => void) {}
+      observe() {
+        observers.push(this.callback);
+      }
+      disconnect() {}
+    };
+    let width = 600;
+    let perLine = 20;
+    const realWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
+    Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
+      configurable: true,
+      get: () => width,
+    });
+    Object.defineProperty(Element.prototype, 'scrollHeight', {
+      configurable: true,
+      get(this: Element) {
+        return this.tagName === 'TEXTAREA' ? lines(this) * perLine : 0;
+      },
+    });
+
+    try {
+      render(<ProvenanceCard row={row({ extracted_value: LONG })} onEdit={jest.fn(async () => {})} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+      const box = screen.getByRole('textbox') as HTMLTextAreaElement;
+      expect(box.style.height).toBe('242px');
+
+      // Half the width: each line now wraps onto two.
+      width = 300;
+      perLine = 40;
+      observers.forEach((notify) => notify());
+
+      expect(box.style.height).toBe('482px');
+      // Nothing is left held on the wrapper after a fit.
+      expect(box.parentElement?.style.minHeight).toBe('');
+    } finally {
+      (global as { ResizeObserver?: unknown }).ResizeObserver = realObserver;
+      if (realWidth) Object.defineProperty(HTMLElement.prototype, 'offsetWidth', realWidth);
+    }
+  });
+
   it('sizes the JSON editor to its text too', () => {
     const competitors = Array.from({ length: 4 }, (_, i) => ({ name: `Rival ${i}` }));
     render(

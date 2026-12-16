@@ -239,3 +239,77 @@ test('the edit box shows the whole value, however long', async ({ page }) => {
   expect(tallest).toBeGreaterThan(76);
   expect(writes).toEqual([]);
 });
+
+test('editing a long value near the end of the list keeps the view still and survives a narrower window', async ({ page }) => {
+  await openReview(page);
+
+  // Read-only: text is typed into the editor and then cancelled.
+  const writes: string[] = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method()) && path.includes('/onboarding/')) {
+      writes.push(`${request.method()} ${path}`);
+    }
+  });
+
+  // The last card whose editor is a text box taller than the old three rows.
+  const titles = await page
+    .locator('div.rounded-lg')
+    .filter({ has: page.getByRole('button', { name: 'Edit', exact: true }) })
+    .locator('h4')
+    .allTextContents();
+  let target: Locator | null = null;
+  for (const title of [...new Set(titles)].reverse()) {
+    const cardEl = card(page, title).first();
+    await cardEl.getByRole('button', { name: 'Edit', exact: true }).click();
+    const boxes = cardEl.locator('textarea');
+    if ((await boxes.count()) > 0 && (await boxes.first().evaluate((el) => el.clientHeight)) > 76) {
+      target = cardEl;
+      break;
+    }
+    await cardEl.getByRole('button', { name: 'Cancel' }).click();
+  }
+  expect(target).not.toBeNull();
+  const box = target!.locator('textarea').first();
+
+  // Scroll every scrolling ancestor (and the page) as far down as it goes,
+  // which is where a shrinking page would pull the view up.
+  const scrollState = () =>
+    box.evaluate((el) => {
+      const tops: number[] = [window.scrollY];
+      for (let node = el.parentElement; node; node = node.parentElement) {
+        if (node.scrollHeight > node.clientHeight + 1) tops.push(node.scrollTop);
+      }
+      return tops;
+    });
+  await box.evaluate((el) => {
+    for (let node = el.parentElement; node; node = node.parentElement) {
+      if (node.scrollHeight > node.clientHeight + 1) node.scrollTop = node.scrollHeight;
+    }
+    window.scrollTo(0, document.body.scrollHeight);
+  });
+  expect(Math.max(...(await scrollState()))).toBeGreaterThan(0);
+
+  // The first key lets the browser bring the caret into view, which is its
+  // own scrolling. From there on, typing must not move anything.
+  await box.focus();
+  await page.keyboard.type('x');
+  const before = await scrollState();
+  expect(Math.max(...before)).toBeGreaterThan(0);
+  await page.keyboard.type('yz and some more words');
+  expect(await scrollState()).toEqual(before);
+  expect(await box.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(0);
+
+  // Narrower window: the text wraps onto more lines and the box follows.
+  const heightWide = await box.evaluate((el) => el.clientHeight);
+  const viewport = page.viewportSize()!;
+  await page.setViewportSize({ width: 700, height: viewport.height });
+  await expect
+    .poll(() => box.evaluate((el) => el.scrollHeight - el.clientHeight))
+    .toBeLessThanOrEqual(0);
+  expect(await box.evaluate((el) => el.clientHeight)).toBeGreaterThanOrEqual(heightWide);
+  await page.setViewportSize(viewport);
+
+  await target!.getByRole('button', { name: 'Cancel' }).click();
+  expect(writes).toEqual([]);
+});
