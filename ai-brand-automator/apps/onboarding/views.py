@@ -925,6 +925,10 @@ class MeetingRecordingViewSet(
         "transcript": [IsAuthenticated, IsTenantViewer],
         "clean_transcript": [IsAuthenticated, IsTenantViewer],
         "stop": [IsAuthenticated, IsTenantEditor],
+        # Hands out a URL that accepts the meeting's audio bytes, so it
+        # needs the role that may record: an action missing from this dict
+        # falls back to bare IsAuthenticated.
+        "upload_session": [IsAuthenticated, IsTenantEditor],
         "destroy": [IsAuthenticated, IsTenantAdmin],
     }
 
