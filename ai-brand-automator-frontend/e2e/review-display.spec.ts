@@ -168,6 +168,12 @@ test('view source opens under the field, with the cleaned transcript and the mis
   await expect(edit).toBeEnabled();
   await edit.click();
   await expect(mission.getByRole('textbox')).toBeVisible();
+  // The edit box shows the whole value: nothing is left to scroll to.
+  const box = mission.getByRole('textbox');
+  expect(await box.inputValue()).not.toBe('');
+  expect(
+    await box.evaluate((el) => el.scrollHeight - el.clientHeight),
+  ).toBeLessThanOrEqual(0);
   await expect(mission.getByRole('button', { name: 'Save' })).toBeEnabled();
   await expect(marked).toBeVisible();
   await mission.getByRole('button', { name: 'Cancel' }).click();
@@ -185,5 +191,125 @@ test('view source opens under the field, with the cleaned transcript and the mis
   await mission.getByRole('button', { name: 'Hide source for Mission Statement' }).click();
   await expect(panel).toHaveCount(0);
 
+  expect(writes).toEqual([]);
+});
+
+test('the edit box shows the whole value, however long', async ({ page }) => {
+  await openReview(page);
+
+  // Read-only: every editor is opened and cancelled, never saved.
+  const writes: string[] = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method()) && path.includes('/onboarding/')) {
+      writes.push(`${request.method()} ${path}`);
+    }
+  });
+
+  // Name the cards first: a card's Edit button goes away while it is edited,
+  // so a locator built on that button would stop matching mid-loop.
+  const titles = await page
+    .locator('div.rounded-lg')
+    .filter({ has: page.getByRole('button', { name: 'Edit', exact: true }) })
+    .locator('h4')
+    .allTextContents();
+  expect(titles.length).toBeGreaterThan(0);
+
+  let checked = 0;
+  let tallest = 0;
+  for (const title of [...new Set(titles)]) {
+    const cardEl = card(page, title).first();
+    await cardEl.getByRole('button', { name: 'Edit', exact: true }).click();
+    const boxes = cardEl.locator('textarea');
+    if ((await boxes.count()) > 0) {
+      const size = await boxes.first().evaluate((el) => ({
+        hidden: el.scrollHeight - el.clientHeight,
+        height: el.clientHeight,
+      }));
+      expect(size.hidden, title).toBeLessThanOrEqual(0);
+      tallest = Math.max(tallest, size.height);
+      checked += 1;
+    }
+    await cardEl.getByRole('button', { name: 'Cancel' }).click();
+  }
+
+  expect(checked).toBeGreaterThan(0);
+  // At least one value needs more than the old three-row box (76px), so
+  // this run did exercise a value that used to be cut off.
+  expect(tallest).toBeGreaterThan(76);
+  expect(writes).toEqual([]);
+});
+
+test('editing a long value near the end of the list keeps the view still and survives a narrower window', async ({ page }) => {
+  await openReview(page);
+
+  // Read-only: text is typed into the editor and then cancelled.
+  const writes: string[] = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method()) && path.includes('/onboarding/')) {
+      writes.push(`${request.method()} ${path}`);
+    }
+  });
+
+  // The last card whose editor is a text box taller than the old three rows.
+  const titles = await page
+    .locator('div.rounded-lg')
+    .filter({ has: page.getByRole('button', { name: 'Edit', exact: true }) })
+    .locator('h4')
+    .allTextContents();
+  let target: Locator | null = null;
+  for (const title of [...new Set(titles)].reverse()) {
+    const cardEl = card(page, title).first();
+    await cardEl.getByRole('button', { name: 'Edit', exact: true }).click();
+    const boxes = cardEl.locator('textarea');
+    if ((await boxes.count()) > 0 && (await boxes.first().evaluate((el) => el.clientHeight)) > 76) {
+      target = cardEl;
+      break;
+    }
+    await cardEl.getByRole('button', { name: 'Cancel' }).click();
+  }
+  expect(target).not.toBeNull();
+  const box = target!.locator('textarea').first();
+
+  // Scroll every scrolling ancestor (and the page) as far down as it goes,
+  // which is where a shrinking page would pull the view up.
+  const scrollState = () =>
+    box.evaluate((el) => {
+      const tops: number[] = [window.scrollY];
+      for (let node = el.parentElement; node; node = node.parentElement) {
+        if (node.scrollHeight > node.clientHeight + 1) tops.push(node.scrollTop);
+      }
+      return tops;
+    });
+  await box.evaluate((el) => {
+    for (let node = el.parentElement; node; node = node.parentElement) {
+      if (node.scrollHeight > node.clientHeight + 1) node.scrollTop = node.scrollHeight;
+    }
+    window.scrollTo(0, document.body.scrollHeight);
+  });
+  expect(Math.max(...(await scrollState()))).toBeGreaterThan(0);
+
+  // The first key lets the browser bring the caret into view, which is its
+  // own scrolling. From there on, typing must not move anything.
+  await box.focus();
+  await page.keyboard.type('x');
+  const before = await scrollState();
+  expect(Math.max(...before)).toBeGreaterThan(0);
+  await page.keyboard.type('yz and some more words');
+  expect(await scrollState()).toEqual(before);
+  expect(await box.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(0);
+
+  // Narrower window: the text wraps onto more lines and the box follows.
+  const heightWide = await box.evaluate((el) => el.clientHeight);
+  const viewport = page.viewportSize()!;
+  await page.setViewportSize({ width: 700, height: viewport.height });
+  await expect
+    .poll(() => box.evaluate((el) => el.scrollHeight - el.clientHeight))
+    .toBeLessThanOrEqual(0);
+  expect(await box.evaluate((el) => el.clientHeight)).toBeGreaterThanOrEqual(heightWide);
+  await page.setViewportSize(viewport);
+
+  await target!.getByRole('button', { name: 'Cancel' }).click();
   expect(writes).toEqual([]);
 });
